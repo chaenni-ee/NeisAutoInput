@@ -117,9 +117,68 @@ def pick_examples(text: str, activities: list[str], per_activity: int = 2, limit
     return chosen[:limit]
 
 
-def new_area_state() -> dict:
+# 처음 열 때 영역마다 보여 줄 흔한 창체 주제. 학교마다 다르므로 체크하지 않은 채로 넣고,
+# 선생님이 실제로 한 활동만 체크합니다. 동아리는 학교마다 달라 비워 둡니다.
+DEFAULT_TOPICS: dict[str, tuple[str, ...]] = {
+    AUTONOMY: (
+        "시업식·개학식 - 새 학기 다짐",
+        "학급 규칙 정하기",
+        "1인 1역 정하기",
+        "학급임원선거",
+        "학급회의(학급자치회)",
+        "방학 반성 및 새 학기 목표 세우기",
+        "생명 존중 및 자살예방교육",
+        "아동학대예방교육",
+        "가정폭력예방교육",
+        "장애학생이해교육",
+        "성폭력예방교육",
+        "학교폭력예방교육",
+        "사이버폭력예방교육",
+        "언어문화개선 및 언어폭력예방교육",
+        "약물 및 사이버중독 예방교육",
+        "스마트폰(지능정보서비스) 과의존 예방교육",
+        "교육활동침해예방교육",
+        "실종·유괴 예방교육",
+        "교통안전교육",
+        "재난안전교육",
+        "소방훈련(화재대피훈련)",
+        "세계시민교육",
+        "현장체험학습",
+    ),
+    CLUB: (),
+    CAREER: (
+        "나의 장점과 흥미 찾기(자기 이해)",
+        "적성·흥미 검사",
+        "부모님과 주변 사람의 직업 알아보기",
+        "다양한 직업 탐색",
+        "꿈을 이룬 사람(롤모델) 조사",
+        "미래 사회와 새로운 직업 상상하기",
+        "나의 꿈 발표·미래 모습 그리기",
+        "꿈을 이루기 위한 실천 계획 세우기",
+        "시간 관리와 방학 생활 계획 세우기",
+        "올바른 습관 기르기(자기 관리)",
+        "진로 관련 도서 읽기",
+        "꿈끼탐색주간",
+        "직업안전교육",
+    ),
+}
+
+
+def default_activities(area: str) -> list[dict]:
+    return [{"text": topic, "checked": False} for topic in DEFAULT_TOPICS.get(area, ())]
+
+
+def add_default_topics(state: dict, area: str) -> int:
+    """목록에 없는 기본 주제를 체크하지 않은 채로 끝에 붙입니다. 붙인 개수를 돌려줍니다."""
+    existing = {item["text"] for item in state["activities"]}
+    added = [item for item in default_activities(area) if item["text"] not in existing]
+    state["activities"].extend(added)
+    return len(added)
+
+
+def new_area_state(area: str = "") -> dict:
     return {
-        "activities": [],
+        "activities": default_activities(area),
         "examples": "",
         "notes": [],
         "min_chars": DEFAULT_MIN_CHARS,
@@ -132,14 +191,16 @@ def normalize_work(raw: dict) -> dict[str, dict]:
     """저장 파일을 읽어 영역마다 빠진 값을 기본값으로 채웁니다."""
     work: dict[str, dict] = {}
     for area in AREAS:
-        state = new_area_state()
+        state = new_area_state(area)
         value = raw.get(area, {}) if isinstance(raw, dict) else {}
-        if isinstance(value, dict):
+        if isinstance(value, dict) and "activities" in value:
+            # 저장한 목록이 있으면 그대로 씁니다. (선생님이 기본 주제를 지웠어도 다시 넣지 않음)
             state["activities"] = [
                 {"text": str(item.get("text", "")).strip(), "checked": bool(item.get("checked", True))}
                 for item in value.get("activities", [])
                 if isinstance(item, dict) and str(item.get("text", "")).strip()
-            ]
+            ] if isinstance(value["activities"], list) else []
+        if isinstance(value, dict):
             state["examples"] = str(value.get("examples", ""))
             state["notes"] = [str(note) for note in value.get("notes", [])] if isinstance(value.get("notes"), list) else []
             for key in ("min_chars", "max_chars", "per_student"):
@@ -155,12 +216,14 @@ def normalize_work(raw: dict) -> dict[str, dict]:
 
 
 def merge_activities(state: dict, activities: list[str]) -> int:
-    """새 활동을 목록 끝에 (체크한 채로) 붙입니다. 이미 있는 활동은 건너뜁니다. 붙인 개수를 돌려줍니다."""
+    """새 활동을 (체크한 채로) 목록 맨 위에 붙입니다. 기본 주제 아래에 묻히지 않게 위에 둡니다.
+    이미 있는 활동은 건너뜁니다. 붙인 개수를 돌려줍니다."""
     existing = {item["text"] for item in state["activities"]}
-    added = 0
+    new_items = []
     for activity in activities:
         if activity and activity not in existing:
-            state["activities"].append({"text": activity, "checked": True})
+            new_items.append({"text": activity, "checked": True})
             existing.add(activity)
-            added += 1
+    state["activities"][:0] = new_items
+    added = len(new_items)
     return added

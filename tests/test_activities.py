@@ -16,6 +16,8 @@ from neis_v4.activities import (
     CAREER,
     CLUB,
     merge_activities,
+    DEFAULT_TOPICS,
+    add_default_topics,
     new_area_state,
     normalize_work,
     parse_plan_text,
@@ -102,6 +104,21 @@ class ActivityWorkTest(unittest.TestCase):
         self.assertEqual(work[CLUB]["activities"], [])
         self.assertEqual(normalize_work("깨짐")[AUTONOMY]["per_student"], 3)
 
+    def test_new_work_shows_unchecked_default_topics(self) -> None:
+        work = normalize_work({})
+        self.assertIn("학급임원선거", [item["text"] for item in work[AUTONOMY]["activities"]])
+        self.assertTrue(work[CAREER]["activities"])
+        self.assertEqual(work[CLUB]["activities"], [])
+        self.assertFalse(any(item["checked"] for area in (AUTONOMY, CLUB, CAREER) for item in work[area]["activities"]))
+
+    def test_saved_empty_list_stays_empty_and_defaults_can_be_readded(self) -> None:
+        work = normalize_work({AUTONOMY: {"activities": []}})
+        self.assertEqual(work[AUTONOMY]["activities"], [])
+        merge_activities(work[AUTONOMY], ["우리 반 다모임"])
+        self.assertEqual(add_default_topics(work[AUTONOMY], AUTONOMY), len(DEFAULT_TOPICS[AUTONOMY]))
+        self.assertEqual(work[AUTONOMY]["activities"][0]["text"], "우리 반 다모임")
+        self.assertEqual(add_default_topics(work[AUTONOMY], AUTONOMY), 0)
+
     def test_storage_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             storage = Storage(Path(folder))
@@ -181,12 +198,14 @@ class ActivityTabTest(unittest.TestCase):
 
     def test_paste_fills_every_area_and_is_saved(self) -> None:
         self.paste_plan(PDF_TEXT)
-        self.assertEqual(self.tab.activity_list.count(), 4)
+        # 붙여 넣은 4개가 맨 위에(체크), 기본 주제는 그 아래에(체크 안 함) 있습니다.
+        self.assertEqual(self.tab.activity_list.count(), 4 + len(DEFAULT_TOPICS[AUTONOMY]))
+        self.assertEqual(self.tab.activity_list.item(4).checkState(), Qt.Unchecked)
         self.assertIn("자율·자치 4개", self.tab.status.text())
         self.tab.area_control.button(CLUB).click()
         self.assertEqual(self.tab.activity_list.item(0).text(), "문화예술교육 즐거운 우쿨렐레교실")
         saved = normalize_work(Storage(Path(self.folder.name)).load_activity_work())
-        self.assertEqual(len(saved[CAREER]["activities"]), 1)
+        self.assertEqual(len(saved[CAREER]["activities"]), 1 + len(DEFAULT_TOPICS[CAREER]))
 
     def test_unchecked_activities_are_not_sent(self) -> None:
         self.paste_plan(PDF_TEXT)

@@ -31,6 +31,8 @@ from PySide6.QtWidgets import (
 
 from neis_v4.activities import (
     AREAS,
+    DEFAULT_TOPICS,
+    add_default_topics,
     example_lines,
     merge_activities,
     normalize_work,
@@ -267,6 +269,9 @@ class ActivityTab(QWidget):
         self.uncheck_all_button.setProperty("variant", "ghost")
         self.delete_button = QPushButton("선택한 활동 삭제")
         self.delete_button.setProperty("variant", "ghost")
+        self.defaults_button = QPushButton("기본 주제 넣기")
+        self.defaults_button.setProperty("variant", "ghost")
+        self.defaults_button.setToolTip("흔히 하는 창체 주제를 체크하지 않은 채로 목록 아래에 다시 넣습니다.")
         self.list_status = QLabel()
         self.list_status.setObjectName("MutedLabel")
         self.list_status.setWordWrap(True)
@@ -400,6 +405,7 @@ class ActivityTab(QWidget):
         list_tools.addWidget(self.check_all_button)
         list_tools.addWidget(self.uncheck_all_button)
         list_tools.addWidget(self.delete_button)
+        list_tools.addWidget(self.defaults_button)
         box.addLayout(list_tools)
         box.addWidget(self.activity_list, 1)
         add_row = QHBoxLayout()
@@ -461,7 +467,7 @@ class ActivityTab(QWidget):
         title = QLabel("생성된 평어가 여기에 표시됩니다")
         title.setObjectName("SectionTitle")
         title.setAlignment(Qt.AlignCenter)
-        detail = QLabel("'운영계획 붙여넣기'로 학교 활동을 불러온 뒤, 평어에 쓸 활동을 체크하세요.")
+        detail = QLabel("기본 주제 중 우리 반이 한 활동을 체크하거나 '운영계획 붙여넣기'로 학교 활동을 불러오세요.")
         detail.setObjectName("MutedLabel")
         detail.setAlignment(Qt.AlignCenter)
         detail.setWordWrap(True)
@@ -515,6 +521,7 @@ class ActivityTab(QWidget):
         self.check_all_button.clicked.connect(lambda: self._check_all(True))
         self.uncheck_all_button.clicked.connect(lambda: self._check_all(False))
         self.delete_button.clicked.connect(self._delete_selected)
+        self.defaults_button.clicked.connect(self._add_default_topics)
         self.per_student.valueChanged.connect(lambda value: self._set_state("per_student", value))
         self.min_chars.valueChanged.connect(self._on_min_chars_changed)
         self.max_chars.valueChanged.connect(self._on_max_chars_changed)
@@ -594,11 +601,10 @@ class ActivityTab(QWidget):
         if not text:
             return
         if merge_activities(self.state, [text]):
-            self._loading_list = True
-            self._append_item(text, True)
-            self._loading_list = False
             self._save_work()
+            self._load_area()
         self.new_activity.clear()
+        self.activity_list.scrollToTop()
         self._update_status_line()
 
     def _check_all(self, checked: bool) -> None:
@@ -618,6 +624,20 @@ class ActivityTab(QWidget):
             self.activity_list.takeItem(row)
         self._loading_list = False
         self._on_list_changed()
+
+    def _add_default_topics(self) -> None:
+        added = add_default_topics(self.state, self.area)
+        if not added:
+            message = (
+                "동아리는 학교마다 달라 기본 주제가 없습니다. 운영계획을 붙여 넣거나 직접 추가하세요."
+                if not DEFAULT_TOPICS.get(self.area)
+                else "기본 주제가 이미 모두 목록에 있습니다."
+            )
+            set_faded_text(self.status, message)
+            return
+        self._save_work()
+        self._load_area()
+        set_faded_text(self.status, f"기본 주제 {added}개를 넣었습니다. 우리 반이 실제로 한 활동만 체크하세요.")
 
     def checked_activities(self) -> list[str]:
         return [item["text"] for item in self.state["activities"] if item["checked"]]
