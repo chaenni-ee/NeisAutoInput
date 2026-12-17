@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import time
 from abc import ABC, abstractmethod
+from dataclasses import replace
 
 from neis_v4.models import GenerationRequest, GenerationResult
 
@@ -10,6 +11,27 @@ from neis_v4.models import GenerationRequest, GenerationResult
 # 응답이 없을 때 무한정 기다리지 않도록 요청 1회당 최대 대기 시간(초)을 둡니다.
 # AI 평어는 학생 전체를 한 번에 받으므로 학생 수가 많아도 넉넉하게 둡니다.
 REQUEST_TIMEOUT_SECONDS = 300
+
+
+# 교과 평어 한 줄(학생 1명)의 목표 글자 수입니다. 공백을 포함해 셉니다.
+COMMENT_MIN_CHARS = 130
+COMMENT_MAX_CHARS = 140
+
+
+def comment_length(text: str) -> int:
+    """공백 포함 글자 수. NEIS 입력 표의 글자 수와 같은 방식으로 셉니다."""
+    return len(text.strip())
+
+
+def is_length_in_range(text: str) -> bool:
+    return COMMENT_MIN_CHARS <= comment_length(text) <= COMMENT_MAX_CHARS
+
+
+def _distance_from_range(text: str) -> int:
+    length = comment_length(text)
+    if length < COMMENT_MIN_CHARS:
+        return COMMENT_MIN_CHARS - length
+    return max(0, length - COMMENT_MAX_CHARS)
 
 
 class AIProviderError(RuntimeError):
@@ -102,7 +124,50 @@ def append_custom_prompt(prompt: str, custom_prompt: str) -> str:
     )
 
 
+def build_length_fix_prompt(request: GenerationRequest, repair_text: str = "") -> str:
+    """목표 글자 수를 벗어난 평어만 길이를 맞춰 다시 쓰게 하는 지시문입니다."""
+    target = (COMMENT_MIN_CHARS + COMMENT_MAX_CHARS) // 2
+    lines = []
+    for line in request.length_fix_lines:
+        length = comment_length(line)
+        if length > COMMENT_MAX_CHARS:
+            hint = f"현재 {length}자, 약 {length - target}자 줄이기"
+        else:
+            hint = f"현재 {length}자, 약 {target - length}자 늘리기"
+        lines.append(f"[{hint}] {line.strip()}")
+    repair = ""
+    if repair_text:
+        repair = f"""
+# 보정 지시
+아래 이전 출력은 줄 수가 맞지 않았습니다. 반드시 {request.student_count}줄만 다시 작성하십시오.
+이전 출력:
+{repair_text}
+"""
+    prompt = f"""
+# 역할
+당신은 초등학교 생활기록부 교과 평어의 분량을 다듬는 교사 보조 전문가입니다.
+
+# 작업
+아래 {request.student_count}개의 평어를 각각 공백 포함 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자(목표 약 {target}자)로 고쳐 쓰십시오.
+대괄호 안의 안내는 현재 글자 수와 늘리거나 줄일 양입니다. 출력에는 넣지 마십시오.
+
+# 고칠 평어
+{chr(10).join(lines)}
+{repair}
+
+# 규칙
+1. 입력 순서대로 한 줄에 평어 하나씩, 정확히 {request.student_count}줄만 출력하십시오.
+2. 내용, 문장 수, 성취기준, 명사형 종결 어미('~함', '~음', '~임' 등)는 그대로 유지하십시오.
+3. 길면 덜 중요한 수식어를 덜어 내고, 짧으면 학습 활동의 구체적인 모습이나 그 의미를 보태십시오.
+4. 모든 문장은 마침표(.)로 끝내십시오.
+5. 번호, 불릿, 마크다운, 대괄호 안내, 빈 줄을 출력하지 마십시오.
+""".strip()
+    return append_custom_prompt(prompt, request.custom_prompt)
+
+
 def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
+    if request.length_fix_lines:
+        return build_length_fix_prompt(request, repair_text)
     standards = []
     for standard in request.standards:
         domain = f"[{standard.domain}] " if standard.domain else ""
@@ -135,6 +200,7 @@ def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
 # 입력
 - 학생 수: {request.student_count}명
 - 학생 1인당 문장 수: {request.sentence_count}개
+- 학생 1인당 글자 수: 공백 포함 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자
 - 성취기준:
 {chr(10).join(standards)}
 {previous}
@@ -150,6 +216,7 @@ def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
 7. 번호, 불릿, 마크다운, 학생 라벨, 빈 줄을 출력하지 마십시오.
 8. 모든 문장은 마침표(.)로 끝내십시오. 문장과 문장을 쉼표(,)로 이어 붙이지 말고 마침표로 나누십시오.
 9. 성취기준과 관련된 학습 활동에서 드러난 구체적인 모습과 그 의미를 함께 담아 쓰십시오.
+10. 각 줄은 공백 포함 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자로 작성하고, 모든 학생의 분량을 비슷하게 맞추십시오. 문장 수가 적으면 한 문장을 길게, 많으면 각 문장을 짧게 쓰십시오.
 
 # 문장별 성취기준 배분 규칙
 1. 한 학생의 한 문장은 하나의 주요 성취기준을 중심으로 작성하십시오.
@@ -159,6 +226,33 @@ def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
 5. 학생 1인당 문장 수가 1개이면 각 줄은 정확히 1개 문장만 작성하고, 선택한 성취기준 중 하나만 중심으로 삼으십시오.
 """.strip()
     return append_custom_prompt(prompt, request.custom_prompt)
+
+
+def fix_comment_lengths(provider: "AIProvider", request: GenerationRequest, result: GenerationResult) -> GenerationResult:
+    """목표 글자 수를 벗어난 평어만 모아 AI에게 한 번 더 길이를 맞추게 합니다.
+
+    AI는 글자 수를 정확히 세지 못해서, 처음 지시만으로는 학생마다 길이가 들쭉날쭉합니다.
+    다시 받은 평어가 오히려 목표에서 더 멀어졌으면 원래 평어를 그대로 둡니다.
+    """
+    indices = [index for index, comment in enumerate(result.comments) if not is_length_in_range(comment)]
+    if not indices:
+        return result
+    fix_request = replace(
+        request,
+        student_count=len(indices),
+        previous_outputs=[],
+        length_fix_lines=[result.comments[index] for index in indices],
+    )
+    fixed = provider.generate_comments(fix_request)
+    if len(fixed.comments) != len(indices):
+        return result
+    comments = list(result.comments)
+    changed = 0
+    for index, new_comment in zip(indices, fixed.comments):
+        if _distance_from_range(new_comment) < _distance_from_range(comments[index]):
+            comments[index] = new_comment
+            changed += 1
+    return replace(result, comments=comments, length_fixed=changed)
 
 
 _LIST_MARKER = re.compile(r"^\s*(?:[-*•]|\d+[.)](?!\d))\s*")

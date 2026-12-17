@@ -3,7 +3,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -24,7 +25,16 @@ from PySide6.QtWidgets import (
 )
 
 from neis_v4.ai import ClaudeProvider, GeminiProvider, OpenAIProvider, SolarProvider
-from neis_v4.ai.base import AIProviderError, call_with_retry, parse_comments
+from neis_v4.ai.base import (
+    COMMENT_MAX_CHARS,
+    COMMENT_MIN_CHARS,
+    AIProviderError,
+    call_with_retry,
+    comment_length,
+    fix_comment_lengths,
+    is_length_in_range,
+    parse_comments,
+)
 from neis_v4.models import AchievementStandard, AppSettings, GenerationRequest, GenerationResult
 from neis_v4.secrets import SecretStore, no_key_message
 from neis_v4.storage import Storage
@@ -65,18 +75,104 @@ class GenerationWorker(QThread):
                 "Upstage": SolarProvider,
             }
             provider = providers[self.request.provider](self.api_key)
+            on_retry = lambda attempt, limit: self.retrying.emit(
+                f"AI 서버가 바빠 다시 시도하는 중입니다 ({attempt}/{limit}회)"
+            )
+            sleep = lambda seconds: self.msleep(int(seconds * 1000))
             result = call_with_retry(
                 lambda: provider.generate_comments(self.request),
-                on_retry=lambda attempt, limit: self.retrying.emit(
-                    f"AI 서버가 바빠 다시 시도하는 중입니다 ({attempt}/{limit}회)"
-                ),
-                sleep=lambda seconds: self.msleep(int(seconds * 1000)),
+                on_retry=on_retry,
+                sleep=sleep,
             )
+            if any(not is_length_in_range(comment) for comment in result.comments):
+                self.retrying.emit(
+                    f"목표 글자 수({COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자)를 벗어난 평어를 다듬는 중입니다"
+                )
+                try:
+                    result = call_with_retry(
+                        lambda: fix_comment_lengths(provider, self.request, result),
+                        on_retry=on_retry,
+                        sleep=sleep,
+                    )
+                except Exception:
+                    # 글자 수 보정이 실패해도 이미 받은 평어는 그대로 보여 줍니다.
+                    pass
             self.succeeded.emit(result)
         except AIProviderError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:
             self.failed.emit(f"생성 중 오류가 발생했습니다: {exc}")
+
+
+class LineLengthGutter(QWidget):
+    """결과 칸 왼쪽에 줄(학생)마다 글자 수를 보여 줍니다. 목표 범위를 벗어나면 빨간색입니다."""
+
+    WIDTH = 52
+
+    def __init__(self, editor: "CommentEditor") -> None:
+        super().__init__(editor)
+        self.editor = editor
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), QColor("#F5F5F7"))
+        document = self.editor.document()
+        layout = document.documentLayout()
+        offset = self.editor.verticalScrollBar().value()
+        top_margin = self.editor.viewport().y() - self.y()
+        line_height = self.editor.fontMetrics().height()
+        block = document.begin()
+        while block.isValid():
+            rect = layout.blockBoundingRect(block)
+            top = int(rect.top()) - offset + top_margin
+            if top > self.height():
+                break
+            text = block.text()
+            if text.strip() and top + rect.height() >= 0:
+                in_range = is_length_in_range(text)
+                painter.setPen(QColor(COLORS["muted"] if in_range else COLORS["danger"]))
+                font = painter.font()
+                font.setBold(not in_range)
+                painter.setFont(font)
+                painter.drawText(
+                    QRect(0, top, self.WIDTH - 8, line_height),
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    f"{comment_length(text)}자",
+                )
+            block = block.next()
+
+
+class CommentEditor(QTextEdit):
+    """교과 평어 결과 칸. 한 줄 = 학생 1명이고, 줄마다 글자 수를 왼쪽에 표시합니다."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.gutter = LineLengthGutter(self)
+        self.setViewportMargins(LineLengthGutter.WIDTH, 0, 0, 0)
+        self.textChanged.connect(self.gutter.update)
+        self.verticalScrollBar().valueChanged.connect(self.gutter.update)
+        self.document().documentLayout().update.connect(self.gutter.update)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        rect = self.contentsRect()
+        self.gutter.setGeometry(rect.left(), rect.top(), LineLengthGutter.WIDTH, rect.height())
+
+
+def length_summary(comments: list[str]) -> str:
+    """결과 전체의 글자 수 요약. 예: 평균 135자 · 128~142자 · 범위 밖 2줄(3, 7번)"""
+    lengths = [comment_length(comment) for comment in comments]
+    if not lengths:
+        return ""
+    text = (
+        f"글자 수 평균 {round(sum(lengths) / len(lengths))}자 · "
+        f"{min(lengths)}~{max(lengths)}자 · 목표 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자"
+    )
+    outside = [str(number) for number, comment in enumerate(comments, 1) if not is_length_in_range(comment)]
+    if outside:
+        shown = ", ".join(outside[:10]) + (f" 외 {len(outside) - 10}개" if len(outside) > 10 else "")
+        text += f" · 범위 밖 {len(outside)}줄({shown}번)"
+    return text
 
 
 def selected_line_numbers(text: str, start: int, end: int) -> list[int]:
@@ -253,7 +349,14 @@ class AiTab(QWidget):
         self.standards_layout.setContentsMargins(6, 6, 6, 6)
         self.standards_layout.setSpacing(10)
 
-        self.result = QTextEdit()
+        self.result = CommentEditor()
+        self.length_summary = QLabel("")
+        self.length_summary.setObjectName("MutedLabel")
+        self.length_summary.setWordWrap(True)
+        self.length_summary.setToolTip(
+            f"공백을 포함한 글자 수입니다. 목표 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자를 벗어난 줄은 빨간색으로 표시합니다.\n"
+            "마음에 들지 않는 줄은 선택한 뒤 '선택한 줄 다시 생성'을 누르세요."
+        )
         self.result.setPlaceholderText("생성된 교과 평어가 여기에 표시됩니다.")
         self.custom_prompt_toggle = QPushButton("▸ 사용자 프롬프트")
         self.custom_prompt_toggle.setCheckable(True)
@@ -448,7 +551,7 @@ class AiTab(QWidget):
         layout.addWidget(self.result_stack, 1)
         # 결과 바로 아래에 둡니다. 아래 버튼 줄이나 제목 줄에 두면 1366×768 화면의 기본 창 크기에서 잘립니다.
         input_row = QHBoxLayout()
-        input_row.addStretch(1)
+        input_row.addWidget(self.length_summary, 1)
         input_row.addWidget(self.input_controls)
         layout.addLayout(input_row)
         return right
@@ -539,6 +642,7 @@ class AiTab(QWidget):
         self.regenerate_button.clicked.connect(self._regenerate_selected)
         self.cancel_button.clicked.connect(self._cancel_generation)
         self.result.textChanged.connect(self._update_result_buttons)
+        self.result.textChanged.connect(self._update_length_summary)
         self.student_count.valueChanged.connect(lambda _value: self._update_selection_status())
         self.custom_prompt_toggle.toggled.connect(self._toggle_custom_prompt)
         self.custom_prompt.textChanged.connect(self._on_custom_prompt_changed)
@@ -747,6 +851,10 @@ class AiTab(QWidget):
         self.grade.setEnabled(not self.worker)
         self.subject_bar.setEnabled(not self.worker)
         self._update_result_buttons()
+
+    def _update_length_summary(self) -> None:
+        lines = self.result.toPlainText().split("\n")
+        self.length_summary.setText(length_summary([line for line in lines if line.strip()]))
 
     def _update_result_buttons(self) -> None:
         has_result = bool(self.result.toPlainText().strip()) and not self.worker
@@ -974,6 +1082,8 @@ class AiTab(QWidget):
         lines = self._regenerate_lines
         self._regenerate_lines = []
         suffix = " · 자동 보정 1회 수행" if result.repaired else ""
+        if result.length_fixed:
+            suffix += f" · 글자 수 보정 {result.length_fixed}개"
         if lines:
             self.result_stack.setCurrentWidget(self.result)
             if len(result.comments) != len(lines):

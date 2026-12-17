@@ -85,6 +85,8 @@ class GenerationRequest:
     sentence_count: int
     previous_outputs: list[str] = field(default_factory=list)
     custom_prompt: str = ""
+    # 글자 수 보정 요청일 때만 채웁니다. 새로 쓰지 않고 이 평어들의 길이만 고치게 합니다.
+    length_fix_lines: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -92,6 +94,8 @@ class GenerationResult:
     comments: list[str]
     raw_text: str
     repaired: bool = False
+    # 목표 글자 수를 벗어나 다시 다듬은 평어 개수
+    length_fixed: int = 0
 
 
 @dataclass(frozen=True)
