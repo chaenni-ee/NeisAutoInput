@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .ai.model_catalog import normalize_model, normalize_provider, set_fetched_models
-from .models import AppSettings, BehaviorWork, StudentRow
+from .models import AI_CHARS_LIMIT, AppSettings, BehaviorWork, StudentRow
 
 
 APP_NAME = "NeisAutoInputV4"  # 프로그램 이름이 바뀌어도 그대로 둡니다. 바꾸면 기존 작업·설정 폴더(%APPDATA%)를 못 찾습니다.
@@ -46,6 +46,18 @@ def legacy_dir() -> Path | None:
         return None
     return project_root().parent
 
+
+
+def _char_range(data: dict, defaults: AppSettings) -> dict[str, int]:
+    """AI 평어 목표 글자 수를 읽습니다. 범위를 벗어나거나 최소가 최대보다 크면 기본값을 씁니다."""
+    try:
+        low = int(data.get("ai_min_chars", defaults.ai_min_chars))
+        high = int(data.get("ai_max_chars", defaults.ai_max_chars))
+    except (TypeError, ValueError):
+        low, high = defaults.ai_min_chars, defaults.ai_max_chars
+    if not (AI_CHARS_LIMIT[0] <= low <= high <= AI_CHARS_LIMIT[1]):
+        low, high = defaults.ai_min_chars, defaults.ai_max_chars
+    return {"ai_min_chars": low, "ai_max_chars": high}
 
 class Storage:
     def __init__(self, root: Path | None = None) -> None:
@@ -175,6 +187,7 @@ class Storage:
                     str(data.get("behavior_claude_model", data.get("claude_model", defaults.behavior_claude_model))),
                 ),
                 behavior_sentence_count=int(data.get("behavior_sentence_count", defaults.behavior_sentence_count)),
+                **_char_range(data, defaults),
                 ai_custom_prompt=str(data.get("ai_custom_prompt", defaults.ai_custom_prompt)),
                 behavior_custom_prompt=str(data.get("behavior_custom_prompt", defaults.behavior_custom_prompt)),
                 notified_update_version=str(data.get("notified_update_version", defaults.notified_update_version)),

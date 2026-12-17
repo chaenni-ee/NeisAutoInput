@@ -5,6 +5,10 @@ from typing import Any
 from uuid import uuid4
 
 
+# AI 평어 목표 글자 수로 고를 수 있는 범위. NEIS 입력칸 1500byte는 한글 약 500자입니다.
+AI_CHARS_LIMIT = (30, 500)
+
+
 @dataclass
 class AppSettings:
     student_count: int = 20
@@ -33,6 +37,9 @@ class AppSettings:
     behavior_openai_model: str = "gpt-6-luna"
     behavior_claude_model: str = "claude-haiku-5-5"
     behavior_sentence_count: int = 3
+    # AI 교과 평어 한 줄(학생 1명)의 목표 글자 수(공백 포함). AI 평어 화면에서 바꿀 수 있습니다.
+    ai_min_chars: int = 130
+    ai_max_chars: int = 140
     ai_custom_prompt: str = ""
     behavior_custom_prompt: str = ""
     # 새 버전 안내 창을 이미 띄운 버전 (같은 버전은 한 번만 알립니다)
@@ -85,6 +92,9 @@ class GenerationRequest:
     sentence_count: int
     previous_outputs: list[str] = field(default_factory=list)
     custom_prompt: str = ""
+    # 목표 글자 수(공백 포함). 기본값은 AppSettings와 같습니다.
+    min_chars: int = AppSettings.ai_min_chars
+    max_chars: int = AppSettings.ai_max_chars
     # 글자 수 보정 요청일 때만 채웁니다. 새로 쓰지 않고 이 평어들의 길이만 고치게 합니다.
     length_fix_lines: list[str] = field(default_factory=list)
 

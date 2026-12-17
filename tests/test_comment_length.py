@@ -1,22 +1,23 @@
 from __future__ import annotations
 
+import json
 import os
+import tempfile
 import unittest
+from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 
 from neis_v4.ai.base import (
-    COMMENT_MAX_CHARS,
-    COMMENT_MIN_CHARS,
     AIProvider,
     build_prompt,
     comment_length,
     fix_comment_lengths,
     is_length_in_range,
 )
-from neis_v4.models import AchievementStandard, AppSettings, GenerationRequest, GenerationResult
+from neis_v4.models import AI_CHARS_LIMIT, AchievementStandard, AppSettings, GenerationRequest, GenerationResult
 from neis_v4.storage import Storage
 from neis_v4.ui.ai_tab import AiTab, length_summary
 
@@ -69,15 +70,30 @@ class CommentLengthTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_target_is_130_to_140(self) -> None:
-        self.assertEqual((COMMENT_MIN_CHARS, COMMENT_MAX_CHARS), (130, 140))
+    def test_default_target_is_130_to_140(self) -> None:
+        settings = AppSettings()
+        self.assertEqual((settings.ai_min_chars, settings.ai_max_chars), (130, 140))
+        request = make_request()
+        self.assertEqual((request.min_chars, request.max_chars), (130, 140))
 
     def test_length_counts_spaces_but_not_edges(self) -> None:
         self.assertEqual(comment_length("  가 나.  "), 4)
-        self.assertTrue(is_length_in_range(text_of(130)))
-        self.assertTrue(is_length_in_range(text_of(140)))
-        self.assertFalse(is_length_in_range(text_of(129)))
-        self.assertFalse(is_length_in_range(text_of(141)))
+        self.assertTrue(is_length_in_range(text_of(130), 130, 140))
+        self.assertTrue(is_length_in_range(text_of(140), 130, 140))
+        self.assertFalse(is_length_in_range(text_of(129), 130, 140))
+        self.assertFalse(is_length_in_range(text_of(141), 130, 140))
+
+    def test_prompt_uses_custom_range(self) -> None:
+        prompt = build_prompt(make_request(min_chars=200, max_chars=220))
+        self.assertIn("공백 포함 200~220자", prompt)
+        self.assertNotIn("130~140", prompt)
+
+    def test_fix_uses_custom_range(self) -> None:
+        original = GenerationResult([text_of(135), text_of(210)], "")
+        provider = FakeProvider([text_of(205)])
+        fixed = fix_comment_lengths(provider, make_request(min_chars=200, max_chars=220), original)
+        self.assertEqual([comment_length(c) for c in fixed.comments], [205, 210])
+        self.assertEqual(provider.requests[0].length_fix_lines, [text_of(135)])
 
     def test_prompt_asks_for_target_length(self) -> None:
         prompt = build_prompt(make_request())
@@ -117,7 +133,7 @@ class CommentLengthTest(unittest.TestCase):
         self.assertEqual(provider.requests, [])
 
     def test_summary_shows_average_range_and_outside_lines(self) -> None:
-        summary = length_summary([text_of(130), text_of(150), text_of(140)])
+        summary = length_summary([text_of(130), text_of(150), text_of(140)], 130, 140)
         self.assertIn("평균 140자", summary)
         self.assertIn("130~150자", summary)
         self.assertIn("범위 밖 1줄(2번)", summary)
@@ -130,6 +146,45 @@ class CommentLengthTest(unittest.TestCase):
         tab.result.setPlainText("")
         self.assertEqual(tab.length_summary.text(), "")
         tab.close()
+
+    def test_tab_range_inputs_update_settings_and_summary(self) -> None:
+        settings = AppSettings()
+        tab = AiTab(Storage(), settings, MemorySecrets())
+        saved: list[tuple[int, int]] = []
+        tab.settings_changed.connect(lambda: saved.append((settings.ai_min_chars, settings.ai_max_chars)))
+        tab.result.setPlainText(text_of(205))
+        self.assertIn("범위 밖 1줄", tab.length_summary.text())
+        tab.max_chars.setValue(220)
+        tab.min_chars.setValue(200)
+        self.assertEqual((settings.ai_min_chars, settings.ai_max_chars), (200, 220))
+        self.assertEqual(saved[-1], (200, 220))
+        self.assertEqual((tab.result.min_chars, tab.result.max_chars), (200, 220))
+        self.assertIn("목표 200~220자", tab.length_summary.text())
+        self.assertNotIn("범위 밖", tab.length_summary.text())
+        tab.close()
+
+    def test_min_above_max_raises_max(self) -> None:
+        settings = AppSettings()
+        tab = AiTab(Storage(), settings, MemorySecrets())
+        tab.min_chars.setValue(300)
+        self.assertEqual((settings.ai_min_chars, settings.ai_max_chars), (300, 300))
+        tab.max_chars.setValue(250)
+        self.assertEqual((settings.ai_min_chars, settings.ai_max_chars), (250, 250))
+        tab.close()
+
+    def test_range_is_saved_and_bad_values_fall_back(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            storage = Storage(Path(folder))
+            settings = AppSettings(ai_min_chars=180, ai_max_chars=200)
+            storage.save_settings(settings)
+            loaded = storage.load_settings()
+            self.assertEqual((loaded.ai_min_chars, loaded.ai_max_chars), (180, 200))
+            for low, high in ((150, 100), (0, 140), (130, AI_CHARS_LIMIT[1] + 1), ("abc", 140)):
+                storage.config_path.write_text(
+                    json.dumps({"ai_min_chars": low, "ai_max_chars": high}), encoding="utf-8"
+                )
+                loaded = storage.load_settings()
+                self.assertEqual((loaded.ai_min_chars, loaded.ai_max_chars), (130, 140), (low, high))
 
 
 if __name__ == "__main__":

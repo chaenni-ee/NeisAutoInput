@@ -26,8 +26,6 @@ from PySide6.QtWidgets import (
 
 from neis_v4.ai import ClaudeProvider, GeminiProvider, OpenAIProvider, SolarProvider
 from neis_v4.ai.base import (
-    COMMENT_MAX_CHARS,
-    COMMENT_MIN_CHARS,
     AIProviderError,
     call_with_retry,
     comment_length,
@@ -35,7 +33,7 @@ from neis_v4.ai.base import (
     is_length_in_range,
     parse_comments,
 )
-from neis_v4.models import AchievementStandard, AppSettings, GenerationRequest, GenerationResult
+from neis_v4.models import AI_CHARS_LIMIT, AchievementStandard, AppSettings, GenerationRequest, GenerationResult
 from neis_v4.secrets import SecretStore, no_key_message
 from neis_v4.storage import Storage
 from neis_v4.ui.api_keys import ApiKeyManagerDialog
@@ -43,6 +41,7 @@ from neis_v4.ui.provider_controls import ModelSelector, ProviderSelector
 from neis_v4.ui.theme import COLORS, icon
 from neis_v4.ui.widgets import (
     ChoiceSegmentedControl,
+    CompactNumberInput,
     NeisInputControls,
     NumberStepper,
     estimated_progress,
@@ -84,10 +83,9 @@ class GenerationWorker(QThread):
                 on_retry=on_retry,
                 sleep=sleep,
             )
-            if any(not is_length_in_range(comment) for comment in result.comments):
-                self.retrying.emit(
-                    f"목표 글자 수({COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자)를 벗어난 평어를 다듬는 중입니다"
-                )
+            low, high = self.request.min_chars, self.request.max_chars
+            if any(not is_length_in_range(comment, low, high) for comment in result.comments):
+                self.retrying.emit(f"목표 글자 수({low}~{high}자)를 벗어난 평어를 다듬는 중입니다")
                 try:
                     result = call_with_retry(
                         lambda: fix_comment_lengths(provider, self.request, result),
@@ -129,7 +127,7 @@ class LineLengthGutter(QWidget):
                 break
             text = block.text()
             if text.strip() and top + rect.height() >= 0:
-                in_range = is_length_in_range(text)
+                in_range = is_length_in_range(text, self.editor.min_chars, self.editor.max_chars)
                 painter.setPen(QColor(COLORS["muted"] if in_range else COLORS["danger"]))
                 font = painter.font()
                 font.setBold(not in_range)
@@ -145,13 +143,20 @@ class LineLengthGutter(QWidget):
 class CommentEditor(QTextEdit):
     """교과 평어 결과 칸. 한 줄 = 학생 1명이고, 줄마다 글자 수를 왼쪽에 표시합니다."""
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, min_chars: int, max_chars: int, parent=None) -> None:
         super().__init__(parent)
+        self.min_chars = min_chars
+        self.max_chars = max_chars
         self.gutter = LineLengthGutter(self)
         self.setViewportMargins(LineLengthGutter.WIDTH, 0, 0, 0)
         self.textChanged.connect(self.gutter.update)
         self.verticalScrollBar().valueChanged.connect(self.gutter.update)
         self.document().documentLayout().update.connect(self.gutter.update)
+
+    def set_length_range(self, min_chars: int, max_chars: int) -> None:
+        self.min_chars = min_chars
+        self.max_chars = max_chars
+        self.gutter.update()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -159,16 +164,19 @@ class CommentEditor(QTextEdit):
         self.gutter.setGeometry(rect.left(), rect.top(), LineLengthGutter.WIDTH, rect.height())
 
 
-def length_summary(comments: list[str]) -> str:
+def length_summary(comments: list[str], min_chars: int, max_chars: int) -> str:
     """결과 전체의 글자 수 요약. 예: 평균 135자 · 128~142자 · 범위 밖 2줄(3, 7번)"""
     lengths = [comment_length(comment) for comment in comments]
     if not lengths:
         return ""
     text = (
         f"글자 수 평균 {round(sum(lengths) / len(lengths))}자 · "
-        f"{min(lengths)}~{max(lengths)}자 · 목표 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자"
+        f"{min(lengths)}~{max(lengths)}자 · 목표 {min_chars}~{max_chars}자"
     )
-    outside = [str(number) for number, comment in enumerate(comments, 1) if not is_length_in_range(comment)]
+    outside = [
+        str(number) for number, comment in enumerate(comments, 1)
+        if not is_length_in_range(comment, min_chars, max_chars)
+    ]
     if outside:
         shown = ", ".join(outside[:10]) + (f" 외 {len(outside) - 10}개" if len(outside) > 10 else "")
         text += f" · 범위 밖 {len(outside)}줄({shown}번)"
@@ -349,12 +357,19 @@ class AiTab(QWidget):
         self.standards_layout.setContentsMargins(6, 6, 6, 6)
         self.standards_layout.setSpacing(10)
 
-        self.result = CommentEditor()
+        self.result = CommentEditor(settings.ai_min_chars, settings.ai_max_chars)
+        self.min_chars = CompactNumberInput(*AI_CHARS_LIMIT, settings.ai_min_chars)
+        self.max_chars = CompactNumberInput(*AI_CHARS_LIMIT, settings.ai_max_chars)
+        for widget in (self.min_chars, self.max_chars):
+            widget.setToolTip(
+                "학생 1명 평어의 목표 글자 수(공백 포함)입니다.\n"
+                f"숫자를 직접 입력하거나 −/+로 바꿀 수 있습니다 ({AI_CHARS_LIMIT[0]}~{AI_CHARS_LIMIT[1]}자)."
+            )
         self.length_summary = QLabel("")
         self.length_summary.setObjectName("MutedLabel")
         self.length_summary.setWordWrap(True)
         self.length_summary.setToolTip(
-            f"공백을 포함한 글자 수입니다. 목표 {COMMENT_MIN_CHARS}~{COMMENT_MAX_CHARS}자를 벗어난 줄은 빨간색으로 표시합니다.\n"
+            "공백을 포함한 글자 수입니다. 목표 글자 수를 벗어난 줄은 빨간색으로 표시합니다.\n"
             "마음에 들지 않는 줄은 선택한 뒤 '선택한 줄 다시 생성'을 누르세요."
         )
         self.result.setPlaceholderText("생성된 교과 평어가 여기에 표시됩니다.")
@@ -477,6 +492,14 @@ class AiTab(QWidget):
         sentences.addWidget(QLabel("학생당 문장 수"))
         sentences.addWidget(self.sentence_count, 1)
         setup_layout.addLayout(sentences)
+        chars = QHBoxLayout()
+        chars.addWidget(QLabel("목표 글자 수"))
+        chars.addWidget(self.min_chars)
+        chars.addWidget(QLabel("~"))
+        chars.addWidget(self.max_chars)
+        chars.addWidget(QLabel("자 (공백 포함)"))
+        chars.addStretch(1)
+        setup_layout.addLayout(chars)
         setup_layout.addWidget(self.custom_prompt_toggle)
         custom_note = QLabel("기존 작성 규칙과 충돌하지 않는 범위에서만 반영됩니다.")
         custom_note.setObjectName("MutedLabel")
@@ -643,6 +666,8 @@ class AiTab(QWidget):
         self.cancel_button.clicked.connect(self._cancel_generation)
         self.result.textChanged.connect(self._update_result_buttons)
         self.result.textChanged.connect(self._update_length_summary)
+        self.min_chars.valueChanged.connect(self._on_min_chars_changed)
+        self.max_chars.valueChanged.connect(self._on_max_chars_changed)
         self.student_count.valueChanged.connect(lambda _value: self._update_selection_status())
         self.custom_prompt_toggle.toggled.connect(self._toggle_custom_prompt)
         self.custom_prompt.textChanged.connect(self._on_custom_prompt_changed)
@@ -852,9 +877,36 @@ class AiTab(QWidget):
         self.subject_bar.setEnabled(not self.worker)
         self._update_result_buttons()
 
+    def _on_min_chars_changed(self, value: int) -> None:
+        # 최소가 최대보다 커지면 최대도 함께 올립니다.
+        if value > self.max_chars.value():
+            self.max_chars.setValue(value)
+        self._store_char_range()
+
+    def _on_max_chars_changed(self, value: int) -> None:
+        if value < self.min_chars.value():
+            self.min_chars.setValue(value)
+        self._store_char_range()
+
+    def _store_char_range(self) -> None:
+        low, high = self.min_chars.value(), self.max_chars.value()
+        if (low, high) == (self.settings.ai_min_chars, self.settings.ai_max_chars):
+            return
+        self.settings.ai_min_chars = low
+        self.settings.ai_max_chars = high
+        self.settings_changed.emit()
+        self.result.set_length_range(low, high)
+        self._update_length_summary()
+
     def _update_length_summary(self) -> None:
         lines = self.result.toPlainText().split("\n")
-        self.length_summary.setText(length_summary([line for line in lines if line.strip()]))
+        self.length_summary.setText(
+            length_summary(
+                [line for line in lines if line.strip()],
+                self.settings.ai_min_chars,
+                self.settings.ai_max_chars,
+            )
+        )
 
     def _update_result_buttons(self) -> None:
         has_result = bool(self.result.toPlainText().strip()) and not self.worker
@@ -961,6 +1013,8 @@ class AiTab(QWidget):
             standards=standards,
             student_count=student_count,
             sentence_count=int(self.sentence_count.value() or "3"),
+            min_chars=self.settings.ai_min_chars,
+            max_chars=self.settings.ai_max_chars,
             previous_outputs=previous,
             custom_prompt=self.custom_prompt.toPlainText(),
         )
