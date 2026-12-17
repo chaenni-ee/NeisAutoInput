@@ -34,9 +34,11 @@ from neis_v4.ai.base import (
     parse_comments,
 )
 from neis_v4.models import AI_CHARS_LIMIT, AchievementStandard, AppSettings, GenerationRequest, GenerationResult
+from neis_v4.grades import build_student_focus, domains_of, students_with_lower_grades
 from neis_v4.secrets import SecretStore, no_key_message
 from neis_v4.storage import Storage
 from neis_v4.ui.api_keys import ApiKeyManagerDialog
+from neis_v4.ui.grades_dialog import GradesDialog
 from neis_v4.ui.provider_controls import ModelSelector, ProviderSelector
 from neis_v4.ui.theme import COLORS, icon
 from neis_v4.ui.widgets import (
@@ -310,6 +312,19 @@ class AiTab(QWidget):
         self._elapsed_timer.timeout.connect(self._update_elapsed)
         # NEIS 표에 평어를 넣는 함수 (넣은 개수를 돌려줌). 메인 창에서 연결합니다.
         self.comment_sink: Callable[[list[str]], int] | None = None
+        # 평가 결과 표에 학생 이름을 보여 주려고 자동 입력 표의 이름을 받아 옵니다. 이름은 AI에 보내지 않습니다.
+        self.student_names: Callable[[], list[str]] | None = None
+        # 교과별 학생 평가 결과 {"학년군|교과": {학생 번호: {영역: 결과}}}
+        self.grades_store = storage.load_ai_grades()
+        self.grades_button = QPushButton("학생별 평가 결과")
+        self.grades_button.setProperty("variant", "secondary")
+        self.grades_button.setToolTip(
+            "학생마다 영역별 평가 결과(잘함·보통·노력요함)를 넣으면\n"
+            "잘함 영역의 성취기준으로만 평어를 씁니다."
+        )
+        self.grades_status = QLabel()
+        self.grades_status.setObjectName("MutedLabel")
+        self.grades_status.setWordWrap(True)
         self.achievement_data = self.storage.load_achievement_data()
         self.standard_cards: list[StandardCard] = []
         self.standard_checks: list[QCheckBox] = []
@@ -517,7 +532,12 @@ class AiTab(QWidget):
         standards_layout.setSpacing(8)
         heading = QLabel("2. 성취기준 선택")
         heading.setObjectName("SectionTitle")
-        standards_layout.addWidget(heading)
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(heading)
+        heading_row.addStretch(1)
+        heading_row.addWidget(self.grades_button)
+        standards_layout.addLayout(heading_row)
+        standards_layout.addWidget(self.grades_status)
         standards_layout.addWidget(self.grade)
         subject_scroll = QScrollArea()
         subject_scroll.setObjectName("TabScroll")
@@ -667,6 +687,7 @@ class AiTab(QWidget):
         self.result.textChanged.connect(self._update_result_buttons)
         self.result.textChanged.connect(self._update_length_summary)
         self.min_chars.valueChanged.connect(self._on_min_chars_changed)
+        self.grades_button.clicked.connect(self._open_grades)
         self.max_chars.valueChanged.connect(self._on_max_chars_changed)
         self.student_count.valueChanged.connect(lambda _value: self._update_selection_status())
         self.custom_prompt_toggle.toggled.connect(self._toggle_custom_prompt)
@@ -870,12 +891,63 @@ class AiTab(QWidget):
             self.selected_chip_layout.addWidget(chip)
         self.selected_chip_layout.addStretch(1)
         self.selected_chip_scroll.setVisible(bool(selected))
+        self._update_grades_status()
         ready = bool(selected and self.provider.value() and not self.worker)
         self.generate_button.setEnabled(ready)
         # 생성 중에 학년·교과를 바꾸면 이전 교과 결과가 새 교과 화면에 도착하므로 잠급니다.
         self.grade.setEnabled(not self.worker)
         self.subject_bar.setEnabled(not self.worker)
         self._update_result_buttons()
+
+    # ----- 학생별 평가 결과 -----
+    def _grades_key(self) -> str:
+        return f"{self.grade.value()}|{self.current_subject}"
+
+    def _current_grades(self) -> dict[int, dict[str, str]]:
+        return self.grades_store.get(self._grades_key(), {})
+
+    def _update_grades_status(self) -> None:
+        domains = domains_of(self._selected_standards())
+        self.grades_button.setEnabled(bool(domains) and not self.worker)
+        if not domains:
+            self.grades_status.setText("성취기준을 고른 뒤 '학생별 평가 결과'에 잘함·보통·노력요함을 넣을 수 있습니다.")
+            return
+        lower = students_with_lower_grades(
+            self._current_grades(), int(self.student_count.value()), domains
+        )
+        if not lower:
+            self.grades_status.setText("모든 학생 잘함 · 선택한 성취기준을 고루 씁니다.")
+            return
+        shown = ", ".join(map(str, lower[:8])) + (f" 외 {len(lower) - 8}명" if len(lower) > 8 else "")
+        self.grades_status.setText(f"잘함이 아닌 영역이 있는 학생 {len(lower)}명 ({shown}번)")
+
+    def _names_for(self, count: int) -> list[str]:
+        names = self.student_names() if self.student_names else []
+        return [names[index] if index < len(names) and names[index] else f"학생 {index + 1}" for index in range(count)]
+
+    def _open_grades(self) -> None:
+        domains = domains_of(self._selected_standards())
+        if not domains:
+            return
+        count = int(self.student_count.value())
+        current = self._current_grades()
+        dialog = GradesDialog(self._names_for(count), domains, current, self)
+        if dialog.exec() != GradesDialog.Accepted:
+            return
+        # 표에 보인 학생·영역만 바꾸고, 다른 영역(다른 성취기준 선택 때 넣은 값)은 그대로 둡니다.
+        edited = dialog.grades()
+        merged: dict[int, dict[str, str]] = {}
+        for number in set(current) | set(edited):
+            values = dict(current.get(number, {}))
+            if number <= count:
+                for domain in domains:
+                    values.pop(domain, None)
+                values.update(edited.get(number, {}))
+            if values:
+                merged[number] = values
+        self.grades_store[self._grades_key()] = merged
+        self.storage.save_ai_grades(self.grades_store)
+        self._update_grades_status()
 
     def _on_min_chars_changed(self, value: int) -> None:
         # 최소가 최대보다 커지면 최대도 함께 올립니다.
@@ -1004,9 +1076,15 @@ class AiTab(QWidget):
                 if index not in regenerate_lines and line.strip()
             ]
             student_count = len(regenerate_lines)
+            # 결과의 빈 줄은 학생으로 세지 않으므로, 줄 위치를 학생 번호로 바꿉니다.
+            numbers = [
+                sum(1 for line in lines[: index + 1] if line.strip()) for index in regenerate_lines
+            ]
         else:
             previous = self.last_comments
             student_count = int(self.student_count.value())
+            numbers = list(range(1, student_count + 1))
+        student_focus = build_student_focus(self._current_grades(), numbers, domains_of(standards))
         request = GenerationRequest(
             provider=provider,
             model=model,
@@ -1015,6 +1093,7 @@ class AiTab(QWidget):
             sentence_count=int(self.sentence_count.value() or "3"),
             min_chars=self.settings.ai_min_chars,
             max_chars=self.settings.ai_max_chars,
+            student_focus=student_focus,
             previous_outputs=previous,
             custom_prompt=self.custom_prompt.toPlainText(),
         )

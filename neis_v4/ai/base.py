@@ -161,6 +161,32 @@ def build_length_fix_prompt(request: GenerationRequest, repair_text: str = "") -
     return append_custom_prompt(prompt, request.custom_prompt)
 
 
+_LEVEL_GUIDE = {
+    "보통": "보통 · 참여 태도와 성장 가능성 중심으로 긍정적으로",
+    "노력요함": "노력요함 · 노력하는 모습과 앞으로의 성장 중심으로 긍정적으로",
+}
+
+
+def build_focus_section(request: GenerationRequest) -> str:
+    """학생별로 쓸 영역을 알려 주는 부분. 학생별 평가 결과를 쓰지 않으면 빈 문자열입니다."""
+    if not request.student_focus:
+        return ""
+    lines = []
+    for number, focus in enumerate(request.student_focus, 1):
+        line = f"- 학생 {number}: {', '.join(focus.domains)}"
+        if focus.level in _LEVEL_GUIDE:
+            line += f" ({_LEVEL_GUIDE[focus.level]})"
+        lines.append(line)
+    return f"""
+# 학생별 반영 영역
+출력의 n번째 줄은 아래 '학생 n'의 평어입니다. 각 학생은 적힌 영역의 성취기준만 사용하고, 적히지 않은 영역의 성취기준은 그 학생에게 쓰지 마십시오.
+괄호 안내가 있는 학생은 그 안내에 맞게 쓰되, '잘함', '보통', '노력요함' 같은 평가 결과 단어와 부족함을 드러내는 표현은 쓰지 마십시오.
+쓸 수 있는 성취기준이 문장 수보다 적으면 같은 성취기준을 다른 학습 활동이나 관점으로 나누어 쓰십시오.
+아래 '문장별 성취기준 배분 규칙'의 '선택한 성취기준'은 그 학생이 쓸 수 있는 영역의 성취기준을 뜻합니다.
+{chr(10).join(lines)}
+"""
+
+
 def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
     if request.length_fix_lines:
         return build_length_fix_prompt(request, repair_text)
@@ -199,7 +225,7 @@ def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
 - 학생 1인당 글자 수: 공백 포함 {request.min_chars}~{request.max_chars}자
 - 성취기준:
 {chr(10).join(standards)}
-{previous}
+{build_focus_section(request)}{previous}
 {repair}
 
 # 작성 규칙

@@ -84,6 +84,14 @@ class AchievementStandard:
 
 
 @dataclass
+class StudentFocus:
+    """교과 평어에서 학생 1명이 쓸 영역과 그 영역의 평가 결과(잘함·보통·노력요함)."""
+
+    level: str
+    domains: list[str]
+
+
+@dataclass
 class GenerationRequest:
     provider: str
     model: str
@@ -95,6 +103,8 @@ class GenerationRequest:
     # 목표 글자 수(공백 포함). 기본값은 AppSettings와 같습니다.
     min_chars: int = AppSettings.ai_min_chars
     max_chars: int = AppSettings.ai_max_chars
+    # 학생별 평가 결과를 쓸 때만 채웁니다. n번째 항목 = n번째 학생(줄)이 쓸 영역입니다.
+    student_focus: list[StudentFocus] = field(default_factory=list)
     # 글자 수 보정 요청일 때만 채웁니다. 새로 쓰지 않고 이 평어들의 길이만 고치게 합니다.
     length_fix_lines: list[str] = field(default_factory=list)
 

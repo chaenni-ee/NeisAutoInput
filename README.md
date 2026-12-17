@@ -110,6 +110,7 @@ API 키 발급처: [Upstage Console](https://console.upstage.ai/api-keys) · [Go
 | `student.csv` | 다시 쓸 학생 이름 목록 |
 | `hb_work.json` | 행동발달 특성, 초안, 생성 상태 |
 | `hb_custom_traits.json` | 사용자가 추가한 행동발달 특성 |
+| `ai_grades.json` | 교과 평어의 학생별 평가 결과(잘함·보통·노력요함) |
 | `config.json` | 입력 속도, 화면·AI 설정, 추가 지시 |
 
 - **소스 코드로 실행**하면 프로젝트 폴더에, **실행 파일로 실행**하면 `%APPDATA%\NeisAutoInputV4`에 저장됩니다.

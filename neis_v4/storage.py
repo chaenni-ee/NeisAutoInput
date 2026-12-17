@@ -95,6 +95,10 @@ class Storage:
     def custom_traits_path(self) -> Path:
         return self.root / "hb_custom_traits.json"
 
+    @property
+    def ai_grades_path(self) -> Path:
+        return self.root / "ai_grades.json"
+
     def load_fetched_models(self) -> None:
         """'최신 모델 불러오기'로 받아 둔 모델을 목록에 다시 붙입니다. 저장된 모델이 지워지지 않도록 설정보다 먼저 읽습니다."""
         try:
@@ -321,6 +325,34 @@ class Storage:
     def save_custom_traits(self, traits: list[dict[str, str]]) -> Path:
         self._write_json(self.custom_traits_path, {"schema_version": 1, "traits": traits})
         return self.custom_traits_path
+
+    def load_ai_grades(self) -> dict[str, dict[int, dict[str, str]]]:
+        """교과별 학생 평가 결과. {"3~4학년군|국어": {학생 번호: {영역: "보통"}}} 모양입니다."""
+        try:
+            with self.ai_grades_path.open("r", encoding="utf-8") as f:
+                value = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        subjects = value.get("subjects", {}) if isinstance(value, dict) else {}
+        result: dict[str, dict[int, dict[str, str]]] = {}
+        for key, students in subjects.items() if isinstance(subjects, dict) else ():
+            if not isinstance(students, dict):
+                continue
+            result[str(key)] = {
+                int(number): {str(domain): str(level) for domain, level in grades.items()}
+                for number, grades in students.items()
+                if str(number).isdigit() and isinstance(grades, dict) and grades
+            }
+        return result
+
+    def save_ai_grades(self, grades: dict[str, dict[int, dict[str, str]]]) -> Path:
+        subjects = {
+            key: {str(number): value for number, value in sorted(students.items()) if value}
+            for key, students in grades.items()
+        }
+        subjects = {key: students for key, students in subjects.items() if students}
+        self._write_json(self.ai_grades_path, {"schema_version": 1, "subjects": subjects})
+        return self.ai_grades_path
 
     @staticmethod
     def reconcile_student_ids(rows: list[StudentRow], work: BehaviorWork) -> list[StudentRow]:

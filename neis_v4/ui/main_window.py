@@ -81,6 +81,7 @@ class MainWindow(QMainWindow):
         self.behavior_tab.api_keys_changed.connect(self._refresh_api_keys)
         self.settings_tab.api_keys_changed.connect(self._refresh_api_keys)
         self.ai_tab.comment_sink = self.neis_tab.receive_ai_comments
+        self.ai_tab.student_names = lambda: [row.name for row in self.neis_tab.rows()]
         self.behavior_tab.comments_ready.connect(self.neis_tab.put_comments_by_id)
         self.ai_tab.auto_input_requested.connect(self._input_ai_comments)
         self.behavior_tab.auto_input_requested.connect(self._input_behavior_comments)

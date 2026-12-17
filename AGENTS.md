@@ -22,7 +22,7 @@ AI 코딩 도구(Claude Code, Codex, Cursor 등)를 위한 프로젝트 안내�
 
 ## 반드시 지킬 규칙
 
-- **학생 개인정보 보호**: `data.csv`, `student.csv`, `hb_work.json`, `hb_custom_traits.json`, `config.json`은 실제 학생 정보가 들어가는 파일입니다. 읽거나 출력하거나 커밋하지 말고, `.gitignore`에서 빼지 마세요. 테스트와 예시에는 "학생 1" 같은 가짜 데이터만 쓰세요.
+- **학생 개인정보 보호**: `data.csv`, `student.csv`, `hb_work.json`, `hb_custom_traits.json`, `ai_grades.json`, `config.json`은 실제 학생 정보가 들어가는 파일입니다. 읽거나 출력하거나 커밋하지 말고, `.gitignore`에서 빼지 마세요. 테스트와 예시에는 "학생 1" 같은 가짜 데이터만 쓰세요.
 - **API 키**: 코드·파일에 API 키를 적지 마세요. 키는 `neis_v4/secrets.py`가 keyring(Windows 자격 증명 관리자)에 저장합니다. 예외로 Upstage 기본 키는 `.env`(`UPSTAGE_API_KEY`)에만 두고, 빌드할 때 `NeisAutoInputV4.spec`이 가려서 `neis_v4/_bundled_key.py`로 만듭니다. `.env`와 `_bundled_key.py`는 읽거나 출력하거나 커밋하지 마세요.
 - **행동발달 AI 요청에는 학생 이름을 넣지 마세요.** 학생은 `student_id`(UUID)로만 구분합니다.
 - 입력 동작(`runner.py`, `neis_tab.py`)을 바꿀 때는 빈 행 처리, `Esc` 중지, 긴급 중지(`pyautogui.FAILSAFE`)가 그대로 동작해야 합니다. 이 부분은 자동 테스트로 확인되지 않으니, 메모장 등에서 직접 시험해 보라고 사용자에게 안내하세요.
