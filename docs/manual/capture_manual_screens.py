@@ -223,13 +223,13 @@ def main() -> int:
 
     # 행동발달: 선택 특성과 결과
     write_demo_work()
-    window = new_window(2)
+    window = new_window(3)
     window.show()
     save_screen(window, "07-behavior.png")
     close_window(window)
 
     # 환경 설정
-    window = new_window(3)
+    window = new_window(4)
     window.show()
     save_screen(window, "08-settings.png")
     close_window(window)

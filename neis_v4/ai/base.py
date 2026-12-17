@@ -141,7 +141,7 @@ def build_length_fix_prompt(request: GenerationRequest, repair_text: str = "") -
 """
     prompt = f"""
 # 역할
-당신은 초등학교 생활기록부 교과 평어의 분량을 다듬는 교사 보조 전문가입니다.
+당신은 초등학교 생활기록부 평어의 분량을 다듬는 교사 보조 전문가입니다.
 
 # 작업
 아래 {request.student_count}개의 평어를 각각 공백 포함 {low}~{high}자(목표 약 {target}자)로 고쳐 쓰십시오.
@@ -187,9 +187,83 @@ def build_focus_section(request: GenerationRequest) -> str:
 """
 
 
+_AREA_GUIDE = {
+    "자율·자치": "학급·학교 공동체 활동, 안전·예방 교육, 민주시민 활동에서 드러난 참여 태도, 배려, 책임감, 실천 의지",
+    "동아리": "동아리 활동에서 익힌 기능과 흥미, 꾸준한 연습, 친구와의 협력, 발표나 작품으로 드러난 성장",
+    "진로": "자기 이해, 직업 세계 이해, 진로 탐색과 설계 활동에서 드러난 흥미, 강점 발견, 꿈을 위한 다짐과 실천",
+}
+
+
+def build_activity_prompt(request: GenerationRequest, repair_text: str = "") -> str:
+    """창의적 체험활동(자율·자치/동아리/진로) 특기사항 지시문입니다."""
+    area = request.activity_area
+    count = request.student_count
+    per_student = max(1, min(request.activities_per_student, len(request.activities) or 1))
+    activities = "\n".join(f"{index}. {activity}" for index, activity in enumerate(request.activities, 1))
+    notes = [
+        f"- 학생 {number}: {note.strip()}"
+        for number, note in enumerate(request.student_notes, 1)
+        if note.strip()
+    ]
+    notes_section = ""
+    if notes:
+        notes_section = (
+            "\n# 학생별 메모\n출력의 n번째 줄은 '학생 n'의 평어입니다. 메모가 있는 학생은 그 내용을 자연스럽게 반영하십시오.\n"
+            + "\n".join(notes)
+            + "\n"
+        )
+    examples_section = ""
+    if request.examples:
+        examples_section = (
+            "\n# 말투 참고 예시 (그대로 베끼지 말고 문장 구조와 표현을 바꾸어 쓰십시오)\n"
+            + "\n".join(f"- {line}" for line in request.examples)
+            + "\n"
+        )
+    previous = ""
+    if request.previous_outputs:
+        previous = (
+            "\n# 이미 생성된 문장\n"
+            + "\n".join(request.previous_outputs[-20:])
+            + "\n위 문장과 표현·구조가 겹치지 않게 작성하십시오.\n"
+        )
+    repair = ""
+    if repair_text:
+        repair = f"""
+# 보정 지시
+아래 이전 출력은 줄 수가 맞지 않았습니다. 반드시 {count}줄만 다시 작성하십시오.
+이전 출력:
+{repair_text}
+"""
+    prompt = f"""
+# 역할
+당신은 초등학교 생활기록부 창의적 체험활동 '{area}활동' 특기사항을 작성하는 교사 보조 전문가입니다.
+
+# 입력
+- 학생 수: {count}명
+- 학생 1인당 반영할 활동 수: {per_student}개
+- 학생 1인당 글자 수: 공백 포함 {request.min_chars}~{request.max_chars}자
+- 이 학교에서 실제로 한 활동 목록:
+{activities}
+{notes_section}{examples_section}{previous}{repair}
+# 작성 규칙
+1. 각 학생은 한 줄로만 출력하고, 전체 출력은 정확히 {count}줄이어야 합니다.
+2. 학생마다 활동 목록에서 {per_student}개를 골라 쓰되, 학생끼리 활동 조합과 순서가 되도록 겹치지 않게 고르게 나누십시오.
+3. 활동마다 '○○에 참여하여 ~함.'처럼 활동 이름과 그 활동에서 보인 구체적인 모습, 배우거나 느낀 점을 함께 쓰십시오.
+4. 이 영역에서는 {_AREA_GUIDE.get(area, "활동에서 드러난 참여 태도와 성장")}이 드러나게 쓰십시오.
+5. 종결 어미는 '~함', '~음', '~임', '~보임', '~다짐함' 등 명사형으로 끝내고, 모든 문장은 마침표(.)로 끝내십시오.
+6. 각 줄은 공백 포함 {request.min_chars}~{request.max_chars}자로 쓰고 모든 학생의 분량을 비슷하게 맞추십시오.
+7. 활동 목록과 메모에 없는 활동, 직책, 수상, 날짜, 사건을 지어내지 마십시오.
+8. 학생 이름, 주어, 번호, 불릿, 마크다운, 빈 줄을 출력하지 마십시오.
+9. 과장이나 부정적인 표현 없이 긍정적이고 객관적인 관찰 기록으로 쓰십시오.
+""".strip()
+    return append_custom_prompt(prompt, request.custom_prompt)
+
+
 def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
     if request.length_fix_lines:
         return build_length_fix_prompt(request, repair_text)
+    if request.activity_area:
+        return build_activity_prompt(request, repair_text)
     standards = []
     for standard in request.standards:
         domain = f"[{standard.domain}] " if standard.domain else ""

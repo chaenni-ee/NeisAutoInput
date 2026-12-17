@@ -24,6 +24,7 @@ from neis_v4.models import AppSettings
 from neis_v4.roster import StudentRoster
 from neis_v4.secrets import SecretStore
 from neis_v4.storage import Storage, resource_path
+from neis_v4.ui.activity_tab import ActivityTab
 from neis_v4.ui.ai_tab import AiTab
 from neis_v4.ui.behavior_tab import BehaviorTab
 from neis_v4.ui.neis_tab import NeisTab
@@ -57,6 +58,7 @@ class MainWindow(QMainWindow):
 
         self.neis_tab = NeisTab(self.storage, self.settings, self.roster)
         self.ai_tab = AiTab(self.storage, self.settings, self.secrets)
+        self.activity_tab = ActivityTab(self.storage, self.settings, self.secrets)
         self.behavior_tab = BehaviorTab(
             self.storage,
             self.settings,
@@ -76,6 +78,11 @@ class MainWindow(QMainWindow):
         self.neis_tab.settings_changed.connect(self.save_settings)
         self.ai_tab.settings_changed.connect(self._on_runtime_settings_changed)
         self.behavior_tab.settings_changed.connect(self._on_runtime_settings_changed)
+        self.activity_tab.settings_changed.connect(self._on_runtime_settings_changed)
+        self.activity_tab.api_keys_changed.connect(self._refresh_api_keys)
+        self.activity_tab.comment_sink = self.neis_tab.receive_ai_comments
+        self.activity_tab.student_names = lambda: [row.name for row in self.neis_tab.rows()]
+        self.activity_tab.auto_input_requested.connect(self._input_ai_comments)
         self.settings_tab.settings_changed.connect(self.apply_settings)
         self.ai_tab.api_keys_changed.connect(self._refresh_api_keys)
         self.behavior_tab.api_keys_changed.connect(self._refresh_api_keys)
@@ -85,7 +92,7 @@ class MainWindow(QMainWindow):
         self.behavior_tab.comments_ready.connect(self.neis_tab.put_comments_by_id)
         self.ai_tab.auto_input_requested.connect(self._input_ai_comments)
         self.behavior_tab.auto_input_requested.connect(self._input_behavior_comments)
-        for tab in (self.ai_tab, self.behavior_tab):
+        for tab in (self.ai_tab, self.activity_tab, self.behavior_tab):
             tab.stop_input_requested.connect(self.neis_tab.stop_or_cancel)
             self.neis_tab.macro_status_changed.connect(tab.set_macro_status)
 
@@ -112,6 +119,7 @@ class MainWindow(QMainWindow):
 
         self._add_page(sidebar_layout, "자동 입력", "keyboard", self.neis_tab)
         self._add_page(sidebar_layout, "AI 평어", "sparkles", self.ai_tab)
+        self._add_page(sidebar_layout, "창체 평어", "users", self.activity_tab)
         self._add_page(sidebar_layout, "행동발달", "shield-check", self.behavior_tab)
         self._add_page(sidebar_layout, "환경 설정", "settings-2", self.settings_tab)
         sidebar_layout.addStretch(1)
@@ -216,6 +224,7 @@ class MainWindow(QMainWindow):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, self.settings.always_on_top)
         self.show()
         self.ai_tab.refresh_from_settings()
+        self.activity_tab.refresh_from_settings()
         self.behavior_tab.refresh_from_settings()
         self.neis_tab.refresh_lengths()
         self.save_settings()
@@ -239,6 +248,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_api_keys(self) -> None:
         self.ai_tab.refresh_api_keys()
+        self.activity_tab.refresh_api_keys()
         self.behavior_tab.refresh_api_keys()
         self.settings_tab.refresh_api_keys()
 
@@ -247,7 +257,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         # AI 요청은 중간에 끊을 수 없으므로 끝날 때까지 닫기를 미룹니다.
-        if self.ai_tab.is_busy() or self.behavior_tab.worker:
+        if self.ai_tab.is_busy() or self.activity_tab.is_busy() or self.behavior_tab.worker:
             QMessageBox.information(
                 self,
                 "AI 생성 중",

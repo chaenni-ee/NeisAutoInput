@@ -42,6 +42,9 @@ class AppSettings:
     ai_max_chars: int = 140
     ai_custom_prompt: str = ""
     behavior_custom_prompt: str = ""
+    # 창체 평어 화면의 AI 서비스와 NEIS 자동 입력 이동 칸
+    activity_provider: str = "Upstage"
+    activity_tab_count: int = 2
     # 새 버전 안내 창을 이미 띄운 버전 (같은 버전은 한 번만 알립니다)
     notified_update_version: str = ""
 
@@ -105,6 +108,13 @@ class GenerationRequest:
     max_chars: int = AppSettings.ai_max_chars
     # 학생별 평가 결과를 쓸 때만 채웁니다. n번째 항목 = n번째 학생(줄)이 쓸 영역입니다.
     student_focus: list[StudentFocus] = field(default_factory=list)
+    # 창체 평어 요청일 때만 채웁니다. activity_area가 비어 있으면 교과 평어입니다.
+    activity_area: str = ""
+    activities: list[str] = field(default_factory=list)
+    activities_per_student: int = 3
+    # n번째 = 학생 n의 메모(예: 학급 회장, 꿈: 수의사). 이름은 넣지 않습니다.
+    student_notes: list[str] = field(default_factory=list)
+    examples: list[str] = field(default_factory=list)
     # 글자 수 보정 요청일 때만 채웁니다. 새로 쓰지 않고 이 평어들의 길이만 고치게 합니다.
     length_fix_lines: list[str] = field(default_factory=list)
 

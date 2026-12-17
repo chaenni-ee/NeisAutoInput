@@ -96,6 +96,10 @@ class Storage:
         return self.root / "hb_custom_traits.json"
 
     @property
+    def activity_work_path(self) -> Path:
+        return self.root / "cc_work.json"
+
+    @property
     def ai_grades_path(self) -> Path:
         return self.root / "ai_grades.json"
 
@@ -194,6 +198,14 @@ class Storage:
                 **_char_range(data, defaults),
                 ai_custom_prompt=str(data.get("ai_custom_prompt", defaults.ai_custom_prompt)),
                 behavior_custom_prompt=str(data.get("behavior_custom_prompt", defaults.behavior_custom_prompt)),
+                activity_provider=normalize_provider(
+                    str(data.get("activity_provider", defaults.activity_provider))
+                ),
+                activity_tab_count=(
+                    int(data.get("activity_tab_count", defaults.activity_tab_count))
+                    if int(data.get("activity_tab_count", defaults.activity_tab_count)) in (2, 3, 4)
+                    else defaults.activity_tab_count
+                ),
                 notified_update_version=str(data.get("notified_update_version", defaults.notified_update_version)),
             )
         except Exception:
@@ -325,6 +337,20 @@ class Storage:
     def save_custom_traits(self, traits: list[dict[str, str]]) -> Path:
         self._write_json(self.custom_traits_path, {"schema_version": 1, "traits": traits})
         return self.custom_traits_path
+
+    def load_activity_work(self) -> dict:
+        """창체 평어 작업(영역별 활동 목록·학생 메모·예시 문장·목표 글자 수). 없거나 깨졌으면 빈 dict."""
+        try:
+            with self.activity_work_path.open("r", encoding="utf-8") as f:
+                value = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        areas = value.get("areas", {}) if isinstance(value, dict) else {}
+        return areas if isinstance(areas, dict) else {}
+
+    def save_activity_work(self, areas: dict) -> Path:
+        self._write_json(self.activity_work_path, {"schema_version": 1, "areas": areas})
+        return self.activity_work_path
 
     def load_ai_grades(self) -> dict[str, dict[int, dict[str, str]]]:
         """교과별 학생 평가 결과. {"3~4학년군|국어": {학생 번호: {영역: "보통"}}} 모양입니다."""
