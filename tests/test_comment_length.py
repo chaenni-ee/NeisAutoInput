@@ -24,7 +24,7 @@ from neis_v4.ai.base import (
 from neis_v4.models import AI_CHARS_LIMIT, AchievementStandard, AppSettings, GenerationRequest, GenerationResult
 from neis_v4.storage import Storage
 from neis_v4.ui import ai_tab as ai_tab_module
-from neis_v4.ui.ai_tab import AiTab, GenerationWorker, fit_message, length_summary
+from neis_v4.ui.ai_tab import AiTab, GenerationWorker, fit_message, gutter_labels, length_summary
 
 
 def text_of(length: int) -> str:
@@ -331,6 +331,26 @@ class FitButtonTest(unittest.TestCase):
         with patch.object(ai_tab_module, "OpenAIProvider", Fake):
             worker.run()
         self.assertEqual([comment_length(c) for c in results[0].comments], [138])
+
+    def test_gutter_shows_student_number_name_and_length(self) -> None:
+        self.assertEqual(
+            gutter_labels(3, "학생 3", text_of(135), 130, 140, None, rows=2),
+            [("3번 학생 3", False), ("135자", False)],
+        )
+        self.assertEqual(gutter_labels(3, "학생 3", text_of(150), 130, 140, None, rows=1), [("3번 150자", True)])
+        self.assertEqual(gutter_labels(4, "", text_of(135), 130, 140, None, rows=2)[0], ("4번", False))
+        self.assertEqual(
+            gutter_labels(1, "학생 1", text_of(135), 130, 140, 2, rows=3)[2], ("1문장", True)
+        )
+        self.assertEqual(
+            gutter_labels(1, "학생 1", text_of(135), 130, 140, 2, rows=2)[1], ("135자·1문장", True)
+        )
+
+    def test_tab_gutter_reads_names_from_neis_table(self) -> None:
+        self.tab.student_names = lambda: ["학생 1", "학생 2"]
+        self.assertEqual(self.tab.result.student_names(), ["학생 1", "학생 2"])
+        self.tab.student_names = None
+        self.assertEqual(self.tab.result.student_names(), [])
 
     def test_fit_message_reports_lines_left(self) -> None:
         result = GenerationResult([text_of(135), text_of(100)], "", length_fixed=2)

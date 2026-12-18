@@ -281,6 +281,7 @@ class ActivityTab(QWidget):
 
         self.result = CommentEditor(250, 300)
         self.result.setPlaceholderText("생성된 창체 평어가 여기에 표시됩니다.")
+        self.result.student_names = lambda: self.student_names() if self.student_names else []
         self.length_summary = QLabel("")
         self.length_summary.setObjectName("MutedLabel")
         self.length_summary.setWordWrap(True)

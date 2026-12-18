@@ -124,11 +124,30 @@ class GenerationWorker(QThread):
             self.failed.emit(f"생성 중 오류가 발생했습니다: {exc}")
 
 
-class LineLengthGutter(QWidget):
-    """결과 칸 왼쪽에 줄(학생)마다 글자 수를 보여 줍니다. 목표 범위를 벗어나면 빨간색입니다.
-    문장 수를 정한 경우 문장 수가 다르면 그 아래에 'n문장'을 빨간색으로 보여 줍니다."""
+def gutter_labels(
+    number: int, name: str, text: str, low: int, high: int, sentences: int | None, rows: int
+) -> list[tuple[str, bool]]:
+    """결과 칸 왼쪽에 줄마다 적을 글씨들과 (빨간색으로 보일지) 여부.
 
-    WIDTH = 52
+    줄이 두 줄 이상으로 접혀 보이면 '번호 이름' 아래에 글자 수를, 한 줄뿐이면 '번호 글자 수'만 적습니다.
+    """
+    length_bad = not is_length_in_range(text, low, high)
+    length = (f"{comment_length(text)}자", length_bad)
+    if rows < 2:
+        return [(f"{number}번 {length[0]}", length_bad)]
+    labels = [(f"{number}번 {name}".strip(), False), length]
+    if sentences and count_sentences(text) != sentences and rows >= 3:
+        labels.append((f"{count_sentences(text)}문장", True))
+    elif sentences and count_sentences(text) != sentences:
+        labels[1] = (f"{length[0]}·{count_sentences(text)}문장", True)
+    return labels
+
+
+class LineLengthGutter(QWidget):
+    """결과 칸 왼쪽에 줄(학생)마다 학생 번호·이름과 글자 수를 보여 줍니다.
+    글자 수가 목표 범위를 벗어나거나, 문장 수를 정했는데 다르면 빨간색입니다."""
+
+    WIDTH = 96
 
     def __init__(self, editor: "CommentEditor") -> None:
         super().__init__(editor)
@@ -141,7 +160,10 @@ class LineLengthGutter(QWidget):
         layout = document.documentLayout()
         offset = self.editor.verticalScrollBar().value()
         top_margin = self.editor.viewport().y() - self.y()
-        line_height = self.editor.fontMetrics().height()
+        metrics = self.editor.fontMetrics()
+        line_height = metrics.height()
+        names = self.editor.student_names()
+        number = 0
         block = document.begin()
         while block.isValid():
             rect = layout.blockBoundingRect(block)
@@ -149,27 +171,27 @@ class LineLengthGutter(QWidget):
             if top > self.height():
                 break
             text = block.text()
-            if text.strip() and top + rect.height() >= 0:
-                in_range = is_length_in_range(text, self.editor.min_chars, self.editor.max_chars)
-                painter.setPen(QColor(COLORS["muted"] if in_range else COLORS["danger"]))
-                font = painter.font()
-                font.setBold(not in_range)
-                painter.setFont(font)
-                painter.drawText(
-                    QRect(0, top, self.WIDTH - 8, line_height),
-                    Qt.AlignRight | Qt.AlignVCenter,
-                    f"{comment_length(text)}자",
-                )
-                sentences = self.editor.sentence_count
-                if sentences and count_sentences(text) != sentences:
-                    painter.setPen(QColor(COLORS["danger"]))
-                    font.setBold(True)
-                    painter.setFont(font)
-                    painter.drawText(
-                        QRect(0, top + line_height, self.WIDTH - 8, line_height),
-                        Qt.AlignRight | Qt.AlignVCenter,
-                        f"{count_sentences(text)}문장",
+            if text.strip():
+                number += 1  # 빈 줄은 학생으로 세지 않습니다.
+                if top + rect.height() >= 0:
+                    name = names[number - 1] if number - 1 < len(names) else ""
+                    name = metrics.elidedText(name, Qt.ElideRight, self.WIDTH - 40)
+                    rows = max(1, int(rect.height()) // max(1, line_height))
+                    labels = gutter_labels(
+                        number, name, text, self.editor.min_chars, self.editor.max_chars,
+                        self.editor.sentence_count, rows,
                     )
+                    for row, (label, bad) in enumerate(labels):
+                        font = painter.font()
+                        font.setBold(bad or row == 0)
+                        painter.setFont(font)
+                        color = COLORS["danger"] if bad else (COLORS["text"] if row == 0 else COLORS["muted"])
+                        painter.setPen(QColor(color))
+                        painter.drawText(
+                            QRect(0, top + row * line_height, self.WIDTH - 8, line_height),
+                            Qt.AlignRight | Qt.AlignVCenter,
+                            label,
+                        )
             block = block.next()
 
 
@@ -182,6 +204,8 @@ class CommentEditor(QTextEdit):
         self.max_chars = max_chars
         # 학생당 문장 수(교과 평어만). None이면 문장 수는 확인하지 않습니다.
         self.sentence_count: int | None = None
+        # 줄 번호 옆에 보여 줄 학생 이름(NEIS 입력 표의 이름 칸). 탭이 연결합니다.
+        self.student_names: Callable[[], list[str]] = lambda: []
         self.gutter = LineLengthGutter(self)
         self.setViewportMargins(LineLengthGutter.WIDTH, 0, 0, 0)
         self.textChanged.connect(self.gutter.update)
@@ -434,6 +458,7 @@ class AiTab(QWidget):
 
         self.result = CommentEditor(settings.ai_min_chars, settings.ai_max_chars)
         self.result.set_sentence_count(settings.ai_sentence_count)
+        self.result.student_names = lambda: self.student_names() if self.student_names else []
         self.min_chars = CompactNumberInput(*AI_CHARS_LIMIT, settings.ai_min_chars)
         self.max_chars = CompactNumberInput(*AI_CHARS_LIMIT, settings.ai_max_chars)
         for widget in (self.min_chars, self.max_chars):
