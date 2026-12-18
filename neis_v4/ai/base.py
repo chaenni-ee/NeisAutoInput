@@ -29,6 +29,33 @@ def _distance_from_range(text: str, min_chars: int, max_chars: int) -> int:
     return max(0, length - max_chars)
 
 
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def count_sentences(text: str) -> int:
+    """마침표(.!?) 뒤에 띄어쓰기가 오는 곳을 문장의 끝으로 보고 문장 수를 셉니다."""
+    return len([part for part in _SENTENCE_END.split(text.strip()) if part.strip()])
+
+
+def sentence_target(request: GenerationRequest) -> int | None:
+    """문장 수를 맞춰야 하는 요청이면 그 수를, 아니면 None을 돌려줍니다. 창체 평어는 문장 수를 정하지 않습니다."""
+    if request.activity_area or request.sentence_count < 1:
+        return None
+    return request.sentence_count
+
+
+def per_sentence_chars(request: GenerationRequest) -> int:
+    """목표 글자 수를 문장 수로 나눈 한 문장의 대략적인 길이. AI는 전체 길이보다 문장 길이를 더 잘 맞춥니다."""
+    return round((request.min_chars + request.max_chars) / 2 / max(1, request.sentence_count))
+
+
+def needs_fix(text: str, low: int, high: int, sentences: int | None = None) -> bool:
+    """글자 수가 범위 밖이거나 문장 수가 다르면 True입니다."""
+    if not is_length_in_range(text, low, high):
+        return True
+    return bool(sentences) and count_sentences(text) != sentences
+
+
 class AIProviderError(RuntimeError):
     pass
 
@@ -120,17 +147,33 @@ def append_custom_prompt(prompt: str, custom_prompt: str) -> str:
 
 
 def build_length_fix_prompt(request: GenerationRequest, repair_text: str = "") -> str:
-    """목표 글자 수를 벗어난 평어만 길이를 맞춰 다시 쓰게 하는 지시문입니다."""
+    """목표 글자 수·문장 수를 벗어난 평어만 다시 다듬게 하는 지시문입니다.
+
+    AI는 글자 수를 정확히 세지 못하므로 평어마다 길이가 조금씩 다른 후보를 여러 개 받고,
+    프로그램이 직접 세어서 가장 잘 맞는 후보를 고릅니다(fix_comment_lengths).
+    """
     low, high = request.min_chars, request.max_chars
     target = (low + high) // 2
+    sentences = sentence_target(request)
+    count = len(request.length_fix_lines)
+    per_line = max(1, request.student_count // max(count, 1))
     lines = []
-    for line in request.length_fix_lines:
+    for number, line in enumerate(request.length_fix_lines, 1):
         length = comment_length(line)
+        hints = []
+        if sentences:
+            current = count_sentences(line)
+            if current == sentences:
+                hints.append(f"{sentences}문장 유지")
+            else:
+                hints.append(f"현재 {current}문장 → {sentences}문장으로 맞추기")
         if length > high:
-            hint = f"현재 {length}자, 약 {length - target}자 줄이기"
+            hints.append(f"현재 {length}자 → 약 {length - target}자 줄이기")
+        elif length < low:
+            hints.append(f"현재 {length}자 → 약 {target - length}자 늘리기")
         else:
-            hint = f"현재 {length}자, 약 {target - length}자 늘리기"
-        lines.append(f"[{hint}] {line.strip()}")
+            hints.append(f"현재 {length}자 → 글자 수는 비슷하게 유지")
+        lines.append(f"{number}. [{', '.join(hints)}] {line.strip()}")
     repair = ""
     if repair_text:
         repair = f"""
@@ -139,25 +182,44 @@ def build_length_fix_prompt(request: GenerationRequest, repair_text: str = "") -
 이전 출력:
 {repair_text}
 """
+    if per_line > 1:
+        task = (
+            f"아래 {count}개의 평어를 각각 공백 포함 {low}~{high}자(목표 약 {target}자)로 고쳐 쓰되, "
+            f"평어 하나마다 길이가 조금씩 다른 후보를 {per_line}개씩 쓰십시오. "
+            f"후보는 목표 범위의 짧은 쪽, 가운데, 긴 쪽에 고르게 걸치게 하십시오."
+        )
+        order = (
+            f"1번 평어의 후보 {per_line}줄, 그다음 2번 평어의 후보 {per_line}줄처럼 입력 순서대로 "
+            f"한 줄에 후보 하나씩, 정확히 {request.student_count}줄만 출력하십시오."
+        )
+    else:
+        task = f"아래 {count}개의 평어를 각각 공백 포함 {low}~{high}자(목표 약 {target}자)로 고쳐 쓰십시오."
+        order = f"입력 순서대로 한 줄에 평어 하나씩, 정확히 {request.student_count}줄만 출력하십시오."
+    if sentences:
+        keep = f"내용, 성취기준, 명사형 종결 어미('~함', '~음', '~임' 등)는 유지하고, 문장 수는 정확히 {sentences}문장으로 쓰십시오."
+        sentence_rule = "6. 문장이 많으면 두 문장을 자연스럽게 합치고, 적으면 한 문장을 둘로 나누십시오.\n"
+    else:
+        keep = "내용, 문장 수, 활동 이름, 명사형 종결 어미('~함', '~음', '~임' 등)는 그대로 유지하십시오."
+        sentence_rule = ""
     prompt = f"""
 # 역할
 당신은 초등학교 생활기록부 평어의 분량을 다듬는 교사 보조 전문가입니다.
 
 # 작업
-아래 {request.student_count}개의 평어를 각각 공백 포함 {low}~{high}자(목표 약 {target}자)로 고쳐 쓰십시오.
-대괄호 안의 안내는 현재 글자 수와 늘리거나 줄일 양입니다. 출력에는 넣지 마십시오.
+{task}
+대괄호 안의 안내는 현재 글자 수·문장 수와 고칠 방향입니다. 출력에는 넣지 마십시오.
 
 # 고칠 평어
 {chr(10).join(lines)}
 {repair}
 
 # 규칙
-1. 입력 순서대로 한 줄에 평어 하나씩, 정확히 {request.student_count}줄만 출력하십시오.
-2. 내용, 문장 수, 성취기준, 명사형 종결 어미('~함', '~음', '~임' 등)는 그대로 유지하십시오.
-3. 길면 덜 중요한 수식어를 덜어 내고, 짧으면 학습 활동의 구체적인 모습이나 그 의미를 보태십시오.
+1. {order}
+2. {keep}
+3. 길면 덜 중요한 수식어를 덜어 내고, 짧으면 활동의 구체적인 모습이나 그 의미를 보태십시오.
 4. 모든 문장은 마침표(.)로 끝내십시오.
 5. 번호, 불릿, 마크다운, 대괄호 안내, 빈 줄을 출력하지 마십시오.
-""".strip()
+{sentence_rule}""".strip()
     return append_custom_prompt(prompt, request.custom_prompt)
 
 
@@ -312,7 +374,7 @@ def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
 7. 번호, 불릿, 마크다운, 학생 라벨, 빈 줄을 출력하지 마십시오.
 8. 모든 문장은 마침표(.)로 끝내십시오. 문장과 문장을 쉼표(,)로 이어 붙이지 말고 마침표로 나누십시오.
 9. 성취기준과 관련된 학습 활동에서 드러난 구체적인 모습과 그 의미를 함께 담아 쓰십시오.
-10. 각 줄은 공백 포함 {request.min_chars}~{request.max_chars}자로 작성하고, 모든 학생의 분량을 비슷하게 맞추십시오. 문장 수가 적으면 한 문장을 길게, 많으면 각 문장을 짧게 쓰십시오.
+10. 각 줄은 공백 포함 {request.min_chars}~{request.max_chars}자로 작성하고, 모든 학생의 분량을 비슷하게 맞추십시오. 한 문장은 약 {per_sentence_chars(request)}자 안팎으로 쓰십시오.
 
 # 문장별 성취기준 배분 규칙
 1. 한 학생의 한 문장은 하나의 주요 성취기준을 중심으로 작성하십시오.
@@ -324,35 +386,60 @@ def build_prompt(request: GenerationRequest, repair_text: str = "") -> str:
     return append_custom_prompt(prompt, request.custom_prompt)
 
 
-def fix_comment_lengths(provider: "AIProvider", request: GenerationRequest, result: GenerationResult) -> GenerationResult:
-    """목표 글자 수를 벗어난 평어만 모아 AI에게 한 번 더 길이를 맞추게 합니다.
+# 글자 수 보정 때 평어 하나마다 받을 후보 수와 최대 반복 횟수
+FIX_CANDIDATES = 3
+FIX_ROUNDS = 2
 
-    AI는 글자 수를 정확히 세지 못해서, 처음 지시만으로는 학생마다 길이가 들쭉날쭉합니다.
-    다시 받은 평어가 오히려 목표에서 더 멀어졌으면 원래 평어를 그대로 둡니다.
+
+def fix_comment_lengths(
+    provider: "AIProvider",
+    request: GenerationRequest,
+    result: GenerationResult,
+    rounds: int = FIX_ROUNDS,
+) -> GenerationResult:
+    """목표 글자 수·문장 수를 벗어난 평어만 모아 AI에게 다시 다듬게 합니다.
+
+    AI는 글자 수를 정확히 세지 못해서 한 번 지시로는 학생마다 길이가 들쭉날쭉합니다.
+    그래서 평어마다 후보를 여러 개 받아 프로그램이 직접 세어 가장 잘 맞는 것을 고르고,
+    그래도 벗어난 평어는 최대 rounds번까지 다시 시도합니다.
+    원래 평어보다 나은 후보가 없으면 원래 평어를 그대로 둡니다.
     """
     low, high = request.min_chars, request.max_chars
-    indices = [
-        index for index, comment in enumerate(result.comments)
-        if not is_length_in_range(comment, low, high)
-    ]
-    if not indices:
-        return result
-    fix_request = replace(
-        request,
-        student_count=len(indices),
-        previous_outputs=[],
-        length_fix_lines=[result.comments[index] for index in indices],
-    )
-    fixed = provider.generate_comments(fix_request)
-    if len(fixed.comments) != len(indices):
-        return result
+    sentences = sentence_target(request)
+
+    def score(text: str) -> tuple[int, int]:
+        wrong_sentences = abs(count_sentences(text) - sentences) if sentences else 0
+        return (wrong_sentences, _distance_from_range(text, low, high))
+
     comments = list(result.comments)
-    changed = 0
-    for index, new_comment in zip(indices, fixed.comments):
-        if _distance_from_range(new_comment, low, high) < _distance_from_range(comments[index], low, high):
-            comments[index] = new_comment
-            changed += 1
-    return replace(result, comments=comments, length_fixed=changed)
+    changed: set[int] = set()
+    for attempt in range(rounds):
+        indices = [index for index, comment in enumerate(comments) if needs_fix(comment, low, high, sentences)]
+        if not indices:
+            break
+        fix_request = replace(
+            request,
+            student_count=len(indices) * FIX_CANDIDATES,
+            previous_outputs=[],
+            length_fix_lines=[comments[index] for index in indices],
+        )
+        try:
+            fixed = provider.generate_comments(fix_request)
+        except Exception:
+            if attempt == 0:
+                raise
+            break  # 두 번째 시도가 실패해도 첫 번째로 고친 결과는 살립니다.
+        if len(fixed.comments) != fix_request.student_count:
+            break
+        for slot, index in enumerate(indices):
+            options = fixed.comments[slot * FIX_CANDIDATES:(slot + 1) * FIX_CANDIDATES]
+            best = min(options, key=score)
+            if score(best) < score(comments[index]):
+                comments[index] = best
+                changed.add(index)
+    if not changed:
+        return result
+    return replace(result, comments=comments, length_fixed=len(changed))
 
 
 _LIST_MARKER = re.compile(r"^\s*(?:[-*•]|\d+[.)](?!\d))\s*")

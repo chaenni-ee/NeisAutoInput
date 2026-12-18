@@ -24,7 +24,7 @@ from neis_v4.activities import (
     pick_examples,
 )
 from neis_v4.ai.base import build_prompt
-from neis_v4.models import AppSettings, GenerationRequest
+from neis_v4.models import AppSettings, GenerationRequest, GenerationResult
 from neis_v4.storage import Storage
 from neis_v4.ui.activity_tab import ActivityTab, NotesDialog, PlanPasteDialog
 
@@ -263,6 +263,26 @@ class ActivityTabTest(unittest.TestCase):
         request = worker_class.call_args.args[0]
         self.assertEqual(request.activity_area, AUTONOMY)
         self.assertEqual(self.tab.result_stack.currentWidget(), self.tab.loading_state)
+
+    def test_fit_sends_only_selected_out_of_range_line(self) -> None:
+        self.paste_plan(PDF_TEXT)
+        short, good = "가" * 99 + ".", "나" * 279 + "."
+        self.tab.result.setPlainText(f"{good}\n{short}")
+        cursor = self.tab.result.textCursor()
+        cursor.setPosition(0)
+        cursor.setPosition(len(self.tab.result.toPlainText()), cursor.MoveMode.KeepAnchor)
+        self.tab.result.setTextCursor(cursor)
+        with patch("neis_v4.ui.activity_tab.GenerationWorker") as worker_class:
+            self.tab._fit_selected()
+        request = worker_class.call_args.args[0]
+        self.assertEqual(request.length_fix_lines, [short])
+        self.assertEqual(request.student_count, 1)
+        self.assertEqual(request.examples, [])
+        self.tab.worker = None
+        fixed = "다" * 269 + "."
+        self.tab._on_generated(GenerationResult([fixed], "", length_fixed=1))
+        self.assertEqual(self.tab.result.toPlainText(), f"{good}\n{fixed}")
+        self.assertIn("글자 수를 다듬었습니다", self.tab.status.text())
 
     def test_notes_dialog_paste(self) -> None:
         dialog = NotesDialog(CLUB, ["학생 1", "학생 2", "학생 3"], ["메모"])

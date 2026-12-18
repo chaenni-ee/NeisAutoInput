@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
@@ -39,7 +40,7 @@ from neis_v4.activities import (
     parse_plan_text,
     pick_examples,
 )
-from neis_v4.ai.base import parse_comments
+from neis_v4.ai.base import needs_fix, parse_comments
 from neis_v4.models import AppSettings, GenerationRequest, GenerationResult
 from neis_v4.secrets import SecretStore, no_key_message
 from neis_v4.storage import Storage
@@ -48,6 +49,7 @@ from neis_v4.ui.ai_tab import (
     DEFAULT_COMMENT_SECONDS,
     CommentEditor,
     GenerationWorker,
+    fit_message,
     length_summary,
     replace_lines,
     selected_line_numbers,
@@ -224,6 +226,7 @@ class ActivityTab(QWidget):
         self._abandoned: list[GenerationWorker] = []
         self._worker_area = ""
         self._regenerate_lines: list[int] = []
+        self._fitting = False
         self._requested_student_count = 0
         self._started_at = 0.0
         self._expected_seconds = 0.0
@@ -295,6 +298,13 @@ class ActivityTab(QWidget):
         self.regenerate_button.setProperty("variant", "secondary")
         self.regenerate_button.setIcon(icon("sparkles", COLORS["muted"]))
         self.regenerate_button.setToolTip("결과에서 마음에 들지 않는 줄을 드래그해 선택하거나 커서를 둔 뒤 누르세요.")
+        self.fit_button = QPushButton("글자 수 맞추기")
+        self.fit_button.setProperty("variant", "secondary")
+        self.fit_button.setIcon(icon("settings-2", COLORS["muted"]))
+        self.fit_button.setToolTip(
+            "글자 수가 목표에서 벗어난 줄을 드래그해 선택하거나 커서를 둔 뒤 누르세요.\n"
+            "내용은 그대로 두고 길이만 다듬습니다. 고른 줄 말고는 바뀌지 않습니다."
+        )
         self.cancel_button = QPushButton("생성 취소")
         self.cancel_button.setProperty("variant", "secondary")
         self.status = QLabel("활동을 고른 뒤 평어를 생성하세요.")
@@ -451,6 +461,7 @@ class ActivityTab(QWidget):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.addWidget(self.status, 1)
         layout.addWidget(self.copy_button)
+        layout.addWidget(self.fit_button)
         layout.addWidget(self.regenerate_button)
         layout.addWidget(self.apply_button)
         layout.addWidget(self.generate_button)
@@ -528,6 +539,7 @@ class ActivityTab(QWidget):
         self.student_count.valueChanged.connect(lambda _value: self._update_status_line())
         self.generate_button.clicked.connect(self._generate)
         self.regenerate_button.clicked.connect(self._regenerate_selected)
+        self.fit_button.clicked.connect(self._fit_selected)
         self.copy_button.clicked.connect(self._copy_result)
         self.apply_button.clicked.connect(self._apply_result)
         self.cancel_button.clicked.connect(self._cancel_generation)
@@ -773,6 +785,21 @@ class ActivityTab(QWidget):
             return
         self._start_generation(lines)
 
+    def _fit_selected(self) -> None:
+        cursor = self.result.textCursor()
+        text = self.result.toPlainText()
+        lines = selected_line_numbers(text, cursor.selectionStart(), cursor.selectionEnd())
+        if not lines:
+            QMessageBox.information(self, "줄 선택 필요", "글자 수를 맞출 줄을 결과에서 드래그해 선택하거나 그 줄에 커서를 두세요.")
+            return
+        all_lines = text.split("\n")
+        low, high = self.state["min_chars"], self.state["max_chars"]
+        targets = [index for index in lines if needs_fix(all_lines[index], low, high)]
+        if not targets:
+            QMessageBox.information(self, "이미 맞음", f"고른 줄은 이미 목표({low}~{high}자)에 맞습니다.")
+            return
+        self._start_generation(targets, fit_texts=[all_lines[index] for index in targets])
+
     def build_request(self, regenerate_lines: list[int]) -> GenerationRequest | None:
         activities = self.checked_activities()
         if not activities:
@@ -807,22 +834,35 @@ class ActivityTab(QWidget):
             examples=pick_examples(self.state["examples"], activities),
         )
 
-    def _start_generation(self, regenerate_lines: list[int]) -> None:
+    def _start_generation(self, regenerate_lines: list[int], fit_texts: list[str] | None = None) -> None:
         if self.worker:
             return
         request = self.build_request(regenerate_lines)
         if not request:
             return
+        if fit_texts:
+            # 「글자 수 맞추기」: 내용은 두고 길이만 다듬습니다.
+            request = replace(
+                request,
+                student_count=len(fit_texts),
+                previous_outputs=[],
+                student_notes=[],
+                examples=[],
+                length_fix_lines=fit_texts,
+            )
+        self._fitting = bool(fit_texts)
         self.settings.activity_provider = request.provider
         self.settings_changed.emit()
         self._requested_student_count = request.student_count
         self._regenerate_lines = list(regenerate_lines)
         self._worker_area = self.area
-        self.loading_title.setText(
-            f"선택한 {request.student_count}줄을 다시 생성하고 있습니다"
-            if regenerate_lines
-            else f"{self.area}활동 평어를 생성하고 있습니다"
-        )
+        if fit_texts:
+            title = f"선택한 {len(fit_texts)}줄의 글자 수를 맞추고 있습니다"
+        elif regenerate_lines:
+            title = f"선택한 {request.student_count}줄을 다시 생성하고 있습니다"
+        else:
+            title = f"{self.area}활동 평어를 생성하고 있습니다"
+        self.loading_title.setText(title)
         self.result_stack.setCurrentWidget(self.loading_state)
         set_faded_text(self.status, "생성 중...")
         self.worker = GenerationWorker(request, self.secrets.get_api_key(request.provider), self)
@@ -883,6 +923,7 @@ class ActivityTab(QWidget):
     def _on_generated(self, result: GenerationResult) -> None:
         lines = self._regenerate_lines
         self._regenerate_lines = []
+        fitting, self._fitting = self._fitting, False
         suffix = " · 자동 보정 1회 수행" if result.repaired else ""
         if result.length_fixed:
             suffix += f" · 글자 수 보정 {result.length_fixed}개"
@@ -897,7 +938,12 @@ class ActivityTab(QWidget):
                 self._show_previous_result()
                 return
             text = replace_lines(current, lines, result.comments)
-            message = f"{area}활동 {len(lines)}줄을 다시 생성했습니다{suffix}"
+            if fitting:
+                message = f"{area}활동 " + fit_message(
+                    result, self.work[area]["min_chars"], self.work[area]["max_chars"]
+                )
+            else:
+                message = f"{area}활동 {len(lines)}줄을 다시 생성했습니다{suffix}"
         else:
             text = "\n".join(result.comments)
             message = f"{area}활동 평어 {len(result.comments)}개 생성 완료{suffix}"
@@ -915,6 +961,7 @@ class ActivityTab(QWidget):
             )
 
     def _on_failed(self, message: str) -> None:
+        self._fitting = False
         self._regenerate_lines = []
         QMessageBox.critical(self, "생성 실패", message)
         self._show_previous_result()
@@ -936,6 +983,7 @@ class ActivityTab(QWidget):
         self.copy_button.setEnabled(has_result)
         self.apply_button.setEnabled(has_result)
         self.regenerate_button.setEnabled(has_result and ready)
+        self.fit_button.setEnabled(has_result and ready)
         self.input_controls.button.setEnabled(has_result or self.input_controls.state != "idle")
         self.area_control.setEnabled(True)
         self.paste_button.setEnabled(not self.worker)

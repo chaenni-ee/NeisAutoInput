@@ -40,6 +40,8 @@ class AppSettings:
     # AI 교과 평어 한 줄(학생 1명)의 목표 글자 수(공백 포함). AI 평어 화면에서 바꿀 수 있습니다.
     ai_min_chars: int = 130
     ai_max_chars: int = 140
+    # AI 교과 평어의 학생당 문장 수(1~4). 다음에 열어도 유지됩니다.
+    ai_sentence_count: int = 3
     ai_custom_prompt: str = ""
     behavior_custom_prompt: str = ""
     # 창체 평어 화면의 AI 서비스와 NEIS 자동 입력 이동 칸

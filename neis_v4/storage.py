@@ -48,6 +48,14 @@ def legacy_dir() -> Path | None:
 
 
 
+def _sentence_count(data: dict, defaults: AppSettings) -> int:
+    try:
+        value = int(data.get("ai_sentence_count", defaults.ai_sentence_count))
+    except (TypeError, ValueError):
+        return defaults.ai_sentence_count
+    return value if 1 <= value <= 4 else defaults.ai_sentence_count
+
+
 def _char_range(data: dict, defaults: AppSettings) -> dict[str, int]:
     """AI 평어 목표 글자 수를 읽습니다. 범위를 벗어나거나 최소가 최대보다 크면 기본값을 씁니다."""
     try:
@@ -196,6 +204,7 @@ class Storage:
                 ),
                 behavior_sentence_count=int(data.get("behavior_sentence_count", defaults.behavior_sentence_count)),
                 **_char_range(data, defaults),
+                ai_sentence_count=_sentence_count(data, defaults),
                 ai_custom_prompt=str(data.get("ai_custom_prompt", defaults.ai_custom_prompt)),
                 behavior_custom_prompt=str(data.get("behavior_custom_prompt", defaults.behavior_custom_prompt)),
                 activity_provider=normalize_provider(
