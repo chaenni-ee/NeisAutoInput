@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .ai.model_catalog import normalize_model, normalize_provider, set_fetched_models
-from .models import AppSettings, BehaviorWork, StudentRow
+from .models import AI_CHARS_LIMIT, AppSettings, BehaviorWork, StudentRow
 
 
 APP_NAME = "NeisAutoInputV4"  # 프로그램 이름이 바뀌어도 그대로 둡니다. 바꾸면 기존 작업·설정 폴더(%APPDATA%)를 못 찾습니다.
@@ -47,6 +47,26 @@ def legacy_dir() -> Path | None:
     return project_root().parent
 
 
+
+def _sentence_count(data: dict, defaults: AppSettings) -> int:
+    try:
+        value = int(data.get("ai_sentence_count", defaults.ai_sentence_count))
+    except (TypeError, ValueError):
+        return defaults.ai_sentence_count
+    return value if 1 <= value <= 4 else defaults.ai_sentence_count
+
+
+def _char_range(data: dict, defaults: AppSettings) -> dict[str, int]:
+    """AI 평어 목표 글자 수를 읽습니다. 범위를 벗어나거나 최소가 최대보다 크면 기본값을 씁니다."""
+    try:
+        low = int(data.get("ai_min_chars", defaults.ai_min_chars))
+        high = int(data.get("ai_max_chars", defaults.ai_max_chars))
+    except (TypeError, ValueError):
+        low, high = defaults.ai_min_chars, defaults.ai_max_chars
+    if not (AI_CHARS_LIMIT[0] <= low <= high <= AI_CHARS_LIMIT[1]):
+        low, high = defaults.ai_min_chars, defaults.ai_max_chars
+    return {"ai_min_chars": low, "ai_max_chars": high}
+
 class Storage:
     def __init__(self, root: Path | None = None) -> None:
         self.root = root or app_data_dir()
@@ -82,6 +102,14 @@ class Storage:
     @property
     def custom_traits_path(self) -> Path:
         return self.root / "hb_custom_traits.json"
+
+    @property
+    def activity_work_path(self) -> Path:
+        return self.root / "cc_work.json"
+
+    @property
+    def ai_grades_path(self) -> Path:
+        return self.root / "ai_grades.json"
 
     def load_fetched_models(self) -> None:
         """'최신 모델 불러오기'로 받아 둔 모델을 목록에 다시 붙입니다. 저장된 모델이 지워지지 않도록 설정보다 먼저 읽습니다."""
@@ -175,8 +203,18 @@ class Storage:
                     str(data.get("behavior_claude_model", data.get("claude_model", defaults.behavior_claude_model))),
                 ),
                 behavior_sentence_count=int(data.get("behavior_sentence_count", defaults.behavior_sentence_count)),
+                **_char_range(data, defaults),
+                ai_sentence_count=_sentence_count(data, defaults),
                 ai_custom_prompt=str(data.get("ai_custom_prompt", defaults.ai_custom_prompt)),
                 behavior_custom_prompt=str(data.get("behavior_custom_prompt", defaults.behavior_custom_prompt)),
+                activity_provider=normalize_provider(
+                    str(data.get("activity_provider", defaults.activity_provider))
+                ),
+                activity_tab_count=(
+                    int(data.get("activity_tab_count", defaults.activity_tab_count))
+                    if int(data.get("activity_tab_count", defaults.activity_tab_count)) in (2, 3, 4)
+                    else defaults.activity_tab_count
+                ),
                 notified_update_version=str(data.get("notified_update_version", defaults.notified_update_version)),
             )
         except Exception:
@@ -308,6 +346,48 @@ class Storage:
     def save_custom_traits(self, traits: list[dict[str, str]]) -> Path:
         self._write_json(self.custom_traits_path, {"schema_version": 1, "traits": traits})
         return self.custom_traits_path
+
+    def load_activity_work(self) -> dict:
+        """창체 평어 작업(영역별 활동 목록·학생 메모·예시 문장·목표 글자 수). 없거나 깨졌으면 빈 dict."""
+        try:
+            with self.activity_work_path.open("r", encoding="utf-8") as f:
+                value = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        areas = value.get("areas", {}) if isinstance(value, dict) else {}
+        return areas if isinstance(areas, dict) else {}
+
+    def save_activity_work(self, areas: dict) -> Path:
+        self._write_json(self.activity_work_path, {"schema_version": 1, "areas": areas})
+        return self.activity_work_path
+
+    def load_ai_grades(self) -> dict[str, dict[int, dict[str, str]]]:
+        """교과별 학생 평가 결과. {"3~4학년군|국어": {학생 번호: {영역: "보통"}}} 모양입니다."""
+        try:
+            with self.ai_grades_path.open("r", encoding="utf-8") as f:
+                value = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        subjects = value.get("subjects", {}) if isinstance(value, dict) else {}
+        result: dict[str, dict[int, dict[str, str]]] = {}
+        for key, students in subjects.items() if isinstance(subjects, dict) else ():
+            if not isinstance(students, dict):
+                continue
+            result[str(key)] = {
+                int(number): {str(domain): str(level) for domain, level in grades.items()}
+                for number, grades in students.items()
+                if str(number).isdigit() and isinstance(grades, dict) and grades
+            }
+        return result
+
+    def save_ai_grades(self, grades: dict[str, dict[int, dict[str, str]]]) -> Path:
+        subjects = {
+            key: {str(number): value for number, value in sorted(students.items()) if value}
+            for key, students in grades.items()
+        }
+        subjects = {key: students for key, students in subjects.items() if students}
+        self._write_json(self.ai_grades_path, {"schema_version": 1, "subjects": subjects})
+        return self.ai_grades_path
 
     @staticmethod
     def reconcile_student_ids(rows: list[StudentRow], work: BehaviorWork) -> list[StudentRow]:

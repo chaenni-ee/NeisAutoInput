@@ -5,6 +5,10 @@ from typing import Any
 from uuid import uuid4
 
 
+# AI 평어 목표 글자 수로 고를 수 있는 범위. NEIS 입력칸 1500byte는 한글 약 500자입니다.
+AI_CHARS_LIMIT = (30, 500)
+
+
 @dataclass
 class AppSettings:
     student_count: int = 20
@@ -33,8 +37,16 @@ class AppSettings:
     behavior_openai_model: str = "gpt-6-luna"
     behavior_claude_model: str = "claude-haiku-5-5"
     behavior_sentence_count: int = 3
+    # AI 교과 평어 한 줄(학생 1명)의 목표 글자 수(공백 포함). AI 평어 화면에서 바꿀 수 있습니다.
+    ai_min_chars: int = 130
+    ai_max_chars: int = 140
+    # AI 교과 평어의 학생당 문장 수(1~4). 다음에 열어도 유지됩니다.
+    ai_sentence_count: int = 3
     ai_custom_prompt: str = ""
     behavior_custom_prompt: str = ""
+    # 창체 평어 화면의 AI 서비스와 NEIS 자동 입력 이동 칸
+    activity_provider: str = "Upstage"
+    activity_tab_count: int = 2
     # 새 버전 안내 창을 이미 띄운 버전 (같은 버전은 한 번만 알립니다)
     notified_update_version: str = ""
 
@@ -77,6 +89,14 @@ class AchievementStandard:
 
 
 @dataclass
+class StudentFocus:
+    """교과 평어에서 학생 1명이 쓸 영역과 그 영역의 평가 결과(잘함·보통·노력요함)."""
+
+    level: str
+    domains: list[str]
+
+
+@dataclass
 class GenerationRequest:
     provider: str
     model: str
@@ -85,6 +105,20 @@ class GenerationRequest:
     sentence_count: int
     previous_outputs: list[str] = field(default_factory=list)
     custom_prompt: str = ""
+    # 목표 글자 수(공백 포함). 기본값은 AppSettings와 같습니다.
+    min_chars: int = AppSettings.ai_min_chars
+    max_chars: int = AppSettings.ai_max_chars
+    # 학생별 평가 결과를 쓸 때만 채웁니다. n번째 항목 = n번째 학생(줄)이 쓸 영역입니다.
+    student_focus: list[StudentFocus] = field(default_factory=list)
+    # 창체 평어 요청일 때만 채웁니다. activity_area가 비어 있으면 교과 평어입니다.
+    activity_area: str = ""
+    activities: list[str] = field(default_factory=list)
+    activities_per_student: int = 3
+    # n번째 = 학생 n의 메모(예: 학급 회장, 꿈: 수의사). 이름은 넣지 않습니다.
+    student_notes: list[str] = field(default_factory=list)
+    examples: list[str] = field(default_factory=list)
+    # 글자 수 보정 요청일 때만 채웁니다. 새로 쓰지 않고 이 평어들의 길이만 고치게 합니다.
+    length_fix_lines: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -92,6 +126,8 @@ class GenerationResult:
     comments: list[str]
     raw_text: str
     repaired: bool = False
+    # 목표 글자 수를 벗어나 다시 다듬은 평어 개수
+    length_fixed: int = 0
 
 
 @dataclass(frozen=True)

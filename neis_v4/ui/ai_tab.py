@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
     QCheckBox,
     QFrame,
@@ -24,15 +26,28 @@ from PySide6.QtWidgets import (
 )
 
 from neis_v4.ai import ClaudeProvider, GeminiProvider, OpenAIProvider, SolarProvider
-from neis_v4.ai.base import AIProviderError, call_with_retry, parse_comments
-from neis_v4.models import AchievementStandard, AppSettings, GenerationRequest, GenerationResult
+from neis_v4.ai.base import (
+    AIProviderError,
+    call_with_retry,
+    comment_length,
+    count_sentences,
+    fix_comment_lengths,
+    is_length_in_range,
+    needs_fix,
+    parse_comments,
+    sentence_target,
+)
+from neis_v4.models import AI_CHARS_LIMIT, AchievementStandard, AppSettings, GenerationRequest, GenerationResult
+from neis_v4.grades import build_student_focus, domains_of, students_with_lower_grades
 from neis_v4.secrets import SecretStore, no_key_message
 from neis_v4.storage import Storage
 from neis_v4.ui.api_keys import ApiKeyManagerDialog
+from neis_v4.ui.grades_dialog import GradesDialog
 from neis_v4.ui.provider_controls import ModelSelector, ProviderSelector
 from neis_v4.ui.theme import COLORS, icon
 from neis_v4.ui.widgets import (
     ChoiceSegmentedControl,
+    CompactNumberInput,
     NeisInputControls,
     NumberStepper,
     estimated_progress,
@@ -65,18 +80,168 @@ class GenerationWorker(QThread):
                 "Upstage": SolarProvider,
             }
             provider = providers[self.request.provider](self.api_key)
+            on_retry = lambda attempt, limit: self.retrying.emit(
+                f"AI 서버가 바빠 다시 시도하는 중입니다 ({attempt}/{limit}회)"
+            )
+            sleep = lambda seconds: self.msleep(int(seconds * 1000))
+            if self.request.length_fix_lines:
+                # 「글자 수 맞추기」: 고른 줄의 내용은 두고 길이(문장 수)만 다듬습니다.
+                lines = list(self.request.length_fix_lines)
+                self.retrying.emit("후보 여러 개를 받아 목표에 가장 가까운 것을 고르는 중입니다")
+                result = call_with_retry(
+                    lambda: fix_comment_lengths(
+                        provider,
+                        replace(self.request, length_fix_lines=[], student_count=len(lines)),
+                        GenerationResult(lines, "\n".join(lines)),
+                    ),
+                    on_retry=on_retry,
+                    sleep=sleep,
+                )
+                self.succeeded.emit(result)
+                return
             result = call_with_retry(
                 lambda: provider.generate_comments(self.request),
-                on_retry=lambda attempt, limit: self.retrying.emit(
-                    f"AI 서버가 바빠 다시 시도하는 중입니다 ({attempt}/{limit}회)"
-                ),
-                sleep=lambda seconds: self.msleep(int(seconds * 1000)),
+                on_retry=on_retry,
+                sleep=sleep,
             )
+            low, high = self.request.min_chars, self.request.max_chars
+            sentences = sentence_target(self.request)
+            if any(needs_fix(comment, low, high, sentences) for comment in result.comments):
+                self.retrying.emit(f"목표 글자 수({low}~{high}자)를 벗어난 평어를 다듬는 중입니다")
+                try:
+                    result = call_with_retry(
+                        lambda: fix_comment_lengths(provider, self.request, result),
+                        on_retry=on_retry,
+                        sleep=sleep,
+                    )
+                except Exception:
+                    # 글자 수 보정이 실패해도 이미 받은 평어는 그대로 보여 줍니다.
+                    pass
             self.succeeded.emit(result)
         except AIProviderError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:
             self.failed.emit(f"생성 중 오류가 발생했습니다: {exc}")
+
+
+class LineLengthGutter(QWidget):
+    """결과 칸 왼쪽에 줄(학생)마다 글자 수를 보여 줍니다. 목표 범위를 벗어나면 빨간색입니다.
+    문장 수를 정한 경우 문장 수가 다르면 그 아래에 'n문장'을 빨간색으로 보여 줍니다."""
+
+    WIDTH = 52
+
+    def __init__(self, editor: "CommentEditor") -> None:
+        super().__init__(editor)
+        self.editor = editor
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), QColor("#F5F5F7"))
+        document = self.editor.document()
+        layout = document.documentLayout()
+        offset = self.editor.verticalScrollBar().value()
+        top_margin = self.editor.viewport().y() - self.y()
+        line_height = self.editor.fontMetrics().height()
+        block = document.begin()
+        while block.isValid():
+            rect = layout.blockBoundingRect(block)
+            top = int(rect.top()) - offset + top_margin
+            if top > self.height():
+                break
+            text = block.text()
+            if text.strip() and top + rect.height() >= 0:
+                in_range = is_length_in_range(text, self.editor.min_chars, self.editor.max_chars)
+                painter.setPen(QColor(COLORS["muted"] if in_range else COLORS["danger"]))
+                font = painter.font()
+                font.setBold(not in_range)
+                painter.setFont(font)
+                painter.drawText(
+                    QRect(0, top, self.WIDTH - 8, line_height),
+                    Qt.AlignRight | Qt.AlignVCenter,
+                    f"{comment_length(text)}자",
+                )
+                sentences = self.editor.sentence_count
+                if sentences and count_sentences(text) != sentences:
+                    painter.setPen(QColor(COLORS["danger"]))
+                    font.setBold(True)
+                    painter.setFont(font)
+                    painter.drawText(
+                        QRect(0, top + line_height, self.WIDTH - 8, line_height),
+                        Qt.AlignRight | Qt.AlignVCenter,
+                        f"{count_sentences(text)}문장",
+                    )
+            block = block.next()
+
+
+class CommentEditor(QTextEdit):
+    """교과 평어 결과 칸. 한 줄 = 학생 1명이고, 줄마다 글자 수를 왼쪽에 표시합니다."""
+
+    def __init__(self, min_chars: int, max_chars: int, parent=None) -> None:
+        super().__init__(parent)
+        self.min_chars = min_chars
+        self.max_chars = max_chars
+        # 학생당 문장 수(교과 평어만). None이면 문장 수는 확인하지 않습니다.
+        self.sentence_count: int | None = None
+        self.gutter = LineLengthGutter(self)
+        self.setViewportMargins(LineLengthGutter.WIDTH, 0, 0, 0)
+        self.textChanged.connect(self.gutter.update)
+        self.verticalScrollBar().valueChanged.connect(self.gutter.update)
+        self.document().documentLayout().update.connect(self.gutter.update)
+
+    def set_length_range(self, min_chars: int, max_chars: int) -> None:
+        self.min_chars = min_chars
+        self.max_chars = max_chars
+        self.gutter.update()
+
+    def set_sentence_count(self, sentence_count: int | None) -> None:
+        self.sentence_count = sentence_count
+        self.gutter.update()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        rect = self.contentsRect()
+        self.gutter.setGeometry(rect.left(), rect.top(), LineLengthGutter.WIDTH, rect.height())
+
+
+def length_summary(comments: list[str], min_chars: int, max_chars: int, sentence_count: int | None = None) -> str:
+    """결과 전체의 글자 수 요약. 예: 평균 135자 · 128~142자 · 범위 밖 2줄(3, 7번)"""
+    lengths = [comment_length(comment) for comment in comments]
+    if not lengths:
+        return ""
+    text = (
+        f"글자 수 평균 {round(sum(lengths) / len(lengths))}자 · "
+        f"{min(lengths)}~{max(lengths)}자 · 목표 {min_chars}~{max_chars}자"
+    )
+    outside = [
+        str(number) for number, comment in enumerate(comments, 1)
+        if not is_length_in_range(comment, min_chars, max_chars)
+    ]
+    if outside:
+        text += f" · 범위 밖 {len(outside)}줄({_numbers_text(outside)}번)"
+    if sentence_count:
+        wrong = [
+            str(number) for number, comment in enumerate(comments, 1)
+            if count_sentences(comment) != sentence_count
+        ]
+        if wrong:
+            text += f" · {sentence_count}문장이 아닌 줄 {len(wrong)}개({_numbers_text(wrong)}번)"
+    return text
+
+
+def fit_message(result: GenerationResult, low: int, high: int, sentences: int | None = None) -> str:
+    """「글자 수 맞추기」 결과 안내. 예: 3줄 중 2줄을 맞췄습니다 · 아직 1줄은 목표 밖"""
+    total = len(result.comments)
+    left = sum(1 for comment in result.comments if needs_fix(comment, low, high, sentences))
+    if result.length_fixed == 0:
+        return f"{total}줄을 다듬어 봤지만 더 나은 결과가 없어 그대로 두었습니다. 한 번 더 누르거나 직접 고쳐 주세요."
+    message = f"{total}줄 중 {result.length_fixed}줄의 글자 수를 다듬었습니다"
+    if left:
+        message += f" · 아직 {left}줄은 목표 밖이라 한 번 더 누르거나 직접 고쳐 주세요"
+    return message
+
+
+def _numbers_text(numbers: list[str]) -> str:
+    return ", ".join(numbers[:10]) + (f" 외 {len(numbers) - 10}개" if len(numbers) > 10 else "")
 
 
 def selected_line_numbers(text: str, start: int, end: int) -> list[int]:
@@ -194,6 +359,7 @@ class AiTab(QWidget):
         self._requested_student_count = 0
         # 다시 생성 중인 결과 줄 번호. 비어 있으면 전체 생성입니다.
         self._regenerate_lines: list[int] = []
+        self._fitting = False
         self._started_at = 0.0
         self._expected_seconds = 0.0
         self._base_expected = 0.0
@@ -206,6 +372,19 @@ class AiTab(QWidget):
         self._elapsed_timer.timeout.connect(self._update_elapsed)
         # NEIS 표에 평어를 넣는 함수 (넣은 개수를 돌려줌). 메인 창에서 연결합니다.
         self.comment_sink: Callable[[list[str]], int] | None = None
+        # 평가 결과 표에 학생 이름을 보여 주려고 자동 입력 표의 이름을 받아 옵니다. 이름은 AI에 보내지 않습니다.
+        self.student_names: Callable[[], list[str]] | None = None
+        # 교과별 학생 평가 결과 {"학년군|교과": {학생 번호: {영역: 결과}}}
+        self.grades_store = storage.load_ai_grades()
+        self.grades_button = QPushButton("학생별 평가 결과")
+        self.grades_button.setProperty("variant", "secondary")
+        self.grades_button.setToolTip(
+            "학생마다 영역별 평가 결과(잘함·보통·노력요함)를 넣으면\n"
+            "잘함 영역의 성취기준으로만 평어를 씁니다."
+        )
+        self.grades_status = QLabel()
+        self.grades_status.setObjectName("MutedLabel")
+        self.grades_status.setWordWrap(True)
         self.achievement_data = self.storage.load_achievement_data()
         self.standard_cards: list[StandardCard] = []
         self.standard_checks: list[QCheckBox] = []
@@ -233,7 +412,7 @@ class AiTab(QWidget):
         self.sentence_count = ChoiceSegmentedControl(
             [(f"{count}문장", str(count)) for count in (1, 2, 3, 4)]
         )
-        self.sentence_count.setValue("3")
+        self.sentence_count.setValue(str(settings.ai_sentence_count))
         self.search = QLineEdit()
         self.search.setPlaceholderText("성취기준 검색")
         self.clear_selection = QPushButton("전체 해제")
@@ -253,7 +432,22 @@ class AiTab(QWidget):
         self.standards_layout.setContentsMargins(6, 6, 6, 6)
         self.standards_layout.setSpacing(10)
 
-        self.result = QTextEdit()
+        self.result = CommentEditor(settings.ai_min_chars, settings.ai_max_chars)
+        self.result.set_sentence_count(settings.ai_sentence_count)
+        self.min_chars = CompactNumberInput(*AI_CHARS_LIMIT, settings.ai_min_chars)
+        self.max_chars = CompactNumberInput(*AI_CHARS_LIMIT, settings.ai_max_chars)
+        for widget in (self.min_chars, self.max_chars):
+            widget.setToolTip(
+                "학생 1명 평어의 목표 글자 수(공백 포함)입니다.\n"
+                f"숫자를 직접 입력하거나 −/+로 바꿀 수 있습니다 ({AI_CHARS_LIMIT[0]}~{AI_CHARS_LIMIT[1]}자)."
+            )
+        self.length_summary = QLabel("")
+        self.length_summary.setObjectName("MutedLabel")
+        self.length_summary.setWordWrap(True)
+        self.length_summary.setToolTip(
+            "공백을 포함한 글자 수입니다. 목표 글자 수를 벗어난 줄은 빨간색으로 표시합니다.\n"
+            "마음에 들지 않는 줄은 선택한 뒤 '선택한 줄 다시 생성'을 누르세요."
+        )
         self.result.setPlaceholderText("생성된 교과 평어가 여기에 표시됩니다.")
         self.custom_prompt_toggle = QPushButton("▸ 사용자 프롬프트")
         self.custom_prompt_toggle.setCheckable(True)
@@ -283,6 +477,14 @@ class AiTab(QWidget):
             "선택한 줄만 새로 만들고 나머지는 그대로 둡니다."
         )
         self.regenerate_button.setEnabled(False)
+        self.fit_button = QPushButton("글자 수 맞추기")
+        self.fit_button.setProperty("variant", "secondary")
+        self.fit_button.setIcon(icon("settings-2", COLORS["muted"]))
+        self.fit_button.setToolTip(
+            "글자 수(또는 문장 수)가 목표에서 벗어난 줄을 드래그해 선택하거나 커서를 둔 뒤 누르세요.\n"
+            "내용은 그대로 두고 길이만 다듬습니다. 고른 줄 말고는 바뀌지 않습니다."
+        )
+        self.fit_button.setEnabled(False)
         self.input_controls = NeisInputControls(settings.ai_tab_count)
         self.cancel_button = QPushButton("생성 취소")
         self.cancel_button.setProperty("variant", "secondary")
@@ -374,6 +576,14 @@ class AiTab(QWidget):
         sentences.addWidget(QLabel("학생당 문장 수"))
         sentences.addWidget(self.sentence_count, 1)
         setup_layout.addLayout(sentences)
+        chars = QHBoxLayout()
+        chars.addWidget(QLabel("목표 글자 수"))
+        chars.addWidget(self.min_chars)
+        chars.addWidget(QLabel("~"))
+        chars.addWidget(self.max_chars)
+        chars.addWidget(QLabel("자 (공백 포함)"))
+        chars.addStretch(1)
+        setup_layout.addLayout(chars)
         setup_layout.addWidget(self.custom_prompt_toggle)
         custom_note = QLabel("기존 작성 규칙과 충돌하지 않는 범위에서만 반영됩니다.")
         custom_note.setObjectName("MutedLabel")
@@ -391,7 +601,12 @@ class AiTab(QWidget):
         standards_layout.setSpacing(8)
         heading = QLabel("2. 성취기준 선택")
         heading.setObjectName("SectionTitle")
-        standards_layout.addWidget(heading)
+        heading_row = QHBoxLayout()
+        heading_row.addWidget(heading)
+        heading_row.addStretch(1)
+        heading_row.addWidget(self.grades_button)
+        standards_layout.addLayout(heading_row)
+        standards_layout.addWidget(self.grades_status)
         standards_layout.addWidget(self.grade)
         subject_scroll = QScrollArea()
         subject_scroll.setObjectName("TabScroll")
@@ -448,7 +663,7 @@ class AiTab(QWidget):
         layout.addWidget(self.result_stack, 1)
         # 결과 바로 아래에 둡니다. 아래 버튼 줄이나 제목 줄에 두면 1366×768 화면의 기본 창 크기에서 잘립니다.
         input_row = QHBoxLayout()
-        input_row.addStretch(1)
+        input_row.addWidget(self.length_summary, 1)
         input_row.addWidget(self.input_controls)
         layout.addLayout(input_row)
         return right
@@ -461,6 +676,7 @@ class AiTab(QWidget):
         layout.addWidget(self.selection_status)
         layout.addWidget(self.status, 1)
         layout.addWidget(self.copy_button)
+        layout.addWidget(self.fit_button)
         layout.addWidget(self.regenerate_button)
         layout.addWidget(self.apply_button)
         layout.addWidget(self.generate_button)
@@ -537,8 +753,14 @@ class AiTab(QWidget):
         self.copy_button.clicked.connect(self._copy_result)
         self.apply_button.clicked.connect(self._apply_result)
         self.regenerate_button.clicked.connect(self._regenerate_selected)
+        self.fit_button.clicked.connect(self._fit_selected)
+        self.sentence_count.valueChanged.connect(self._on_sentence_count_changed)
         self.cancel_button.clicked.connect(self._cancel_generation)
         self.result.textChanged.connect(self._update_result_buttons)
+        self.result.textChanged.connect(self._update_length_summary)
+        self.min_chars.valueChanged.connect(self._on_min_chars_changed)
+        self.grades_button.clicked.connect(self._open_grades)
+        self.max_chars.valueChanged.connect(self._on_max_chars_changed)
         self.student_count.valueChanged.connect(lambda _value: self._update_selection_status())
         self.custom_prompt_toggle.toggled.connect(self._toggle_custom_prompt)
         self.custom_prompt.textChanged.connect(self._on_custom_prompt_changed)
@@ -741,12 +963,95 @@ class AiTab(QWidget):
             self.selected_chip_layout.addWidget(chip)
         self.selected_chip_layout.addStretch(1)
         self.selected_chip_scroll.setVisible(bool(selected))
+        self._update_grades_status()
         ready = bool(selected and self.provider.value() and not self.worker)
         self.generate_button.setEnabled(ready)
         # 생성 중에 학년·교과를 바꾸면 이전 교과 결과가 새 교과 화면에 도착하므로 잠급니다.
         self.grade.setEnabled(not self.worker)
         self.subject_bar.setEnabled(not self.worker)
         self._update_result_buttons()
+
+    # ----- 학생별 평가 결과 -----
+    def _grades_key(self) -> str:
+        return f"{self.grade.value()}|{self.current_subject}"
+
+    def _current_grades(self) -> dict[int, dict[str, str]]:
+        return self.grades_store.get(self._grades_key(), {})
+
+    def _update_grades_status(self) -> None:
+        domains = domains_of(self._selected_standards())
+        self.grades_button.setEnabled(bool(domains) and not self.worker)
+        if not domains:
+            self.grades_status.setText("성취기준을 고른 뒤 '학생별 평가 결과'에 잘함·보통·노력요함을 넣을 수 있습니다.")
+            return
+        lower = students_with_lower_grades(
+            self._current_grades(), int(self.student_count.value()), domains
+        )
+        if not lower:
+            self.grades_status.setText("모든 학생 잘함 · 선택한 성취기준을 고루 씁니다.")
+            return
+        shown = ", ".join(map(str, lower[:8])) + (f" 외 {len(lower) - 8}명" if len(lower) > 8 else "")
+        self.grades_status.setText(f"잘함이 아닌 영역이 있는 학생 {len(lower)}명 ({shown}번)")
+
+    def _names_for(self, count: int) -> list[str]:
+        names = self.student_names() if self.student_names else []
+        return [names[index] if index < len(names) and names[index] else f"학생 {index + 1}" for index in range(count)]
+
+    def _open_grades(self) -> None:
+        domains = domains_of(self._selected_standards())
+        if not domains:
+            return
+        count = int(self.student_count.value())
+        current = self._current_grades()
+        dialog = GradesDialog(self._names_for(count), domains, current, self)
+        if dialog.exec() != GradesDialog.Accepted:
+            return
+        # 표에 보인 학생·영역만 바꾸고, 다른 영역(다른 성취기준 선택 때 넣은 값)은 그대로 둡니다.
+        edited = dialog.grades()
+        merged: dict[int, dict[str, str]] = {}
+        for number in set(current) | set(edited):
+            values = dict(current.get(number, {}))
+            if number <= count:
+                for domain in domains:
+                    values.pop(domain, None)
+                values.update(edited.get(number, {}))
+            if values:
+                merged[number] = values
+        self.grades_store[self._grades_key()] = merged
+        self.storage.save_ai_grades(self.grades_store)
+        self._update_grades_status()
+
+    def _on_min_chars_changed(self, value: int) -> None:
+        # 최소가 최대보다 커지면 최대도 함께 올립니다.
+        if value > self.max_chars.value():
+            self.max_chars.setValue(value)
+        self._store_char_range()
+
+    def _on_max_chars_changed(self, value: int) -> None:
+        if value < self.min_chars.value():
+            self.min_chars.setValue(value)
+        self._store_char_range()
+
+    def _store_char_range(self) -> None:
+        low, high = self.min_chars.value(), self.max_chars.value()
+        if (low, high) == (self.settings.ai_min_chars, self.settings.ai_max_chars):
+            return
+        self.settings.ai_min_chars = low
+        self.settings.ai_max_chars = high
+        self.settings_changed.emit()
+        self.result.set_length_range(low, high)
+        self._update_length_summary()
+
+    def _update_length_summary(self) -> None:
+        lines = self.result.toPlainText().split("\n")
+        self.length_summary.setText(
+            length_summary(
+                [line for line in lines if line.strip()],
+                self.settings.ai_min_chars,
+                self.settings.ai_max_chars,
+                self.settings.ai_sentence_count,
+            )
+        )
 
     def _update_result_buttons(self) -> None:
         has_result = bool(self.result.toPlainText().strip()) and not self.worker
@@ -757,6 +1062,7 @@ class AiTab(QWidget):
         self.regenerate_button.setEnabled(
             has_result and bool(self.selected_standards) and bool(self.provider.value())
         )
+        self.fit_button.setEnabled(has_result and bool(self.provider.value()))
 
     def is_busy(self) -> bool:
         """생성 중이거나, 취소한 요청의 응답을 아직 기다리는 중이면 True입니다."""
@@ -816,8 +1122,40 @@ class AiTab(QWidget):
             return
         self._start_generation(lines)
 
-    def _start_generation(self, regenerate_lines: list[int]) -> None:
+    def _on_sentence_count_changed(self, value: str) -> None:
+        count = int(value or "3")
+        self.result.set_sentence_count(count)
+        if count != self.settings.ai_sentence_count:
+            self.settings.ai_sentence_count = count
+            self.settings_changed.emit()
+        self._update_length_summary()
+
+    def _fit_selected(self) -> None:
+        cursor = self.result.textCursor()
+        text = self.result.toPlainText()
+        lines = selected_line_numbers(text, cursor.selectionStart(), cursor.selectionEnd())
+        if not lines:
+            QMessageBox.information(
+                self, "줄 선택 필요", "글자 수를 맞출 줄을 결과에서 드래그해 선택하거나 그 줄에 커서를 두세요."
+            )
+            return
+        all_lines = text.split("\n")
+        low, high = self.settings.ai_min_chars, self.settings.ai_max_chars
+        sentences = self.settings.ai_sentence_count
+        targets = [index for index in lines if needs_fix(all_lines[index], low, high, sentences)]
+        if not targets:
+            QMessageBox.information(
+                self, "이미 맞음",
+                f"고른 줄은 이미 목표({low}~{high}자, {sentences}문장)에 맞습니다.",
+            )
+            return
+        self._start_generation(targets, fit_texts=[all_lines[index] for index in targets])
+
+    def _start_generation(self, regenerate_lines: list[int], fit_texts: list[str] | None = None) -> None:
         if self.worker:
+            return
+        if fit_texts:
+            self._start_fit(regenerate_lines, fit_texts)
             return
         standards = self._selected_standards()
         if not standards:
@@ -844,26 +1182,64 @@ class AiTab(QWidget):
                 if index not in regenerate_lines and line.strip()
             ]
             student_count = len(regenerate_lines)
+            # 결과의 빈 줄은 학생으로 세지 않으므로, 줄 위치를 학생 번호로 바꿉니다.
+            numbers = [
+                sum(1 for line in lines[: index + 1] if line.strip()) for index in regenerate_lines
+            ]
         else:
             previous = self.last_comments
             student_count = int(self.student_count.value())
+            numbers = list(range(1, student_count + 1))
+        student_focus = build_student_focus(self._current_grades(), numbers, domains_of(standards))
         request = GenerationRequest(
             provider=provider,
             model=model,
             standards=standards,
             student_count=student_count,
             sentence_count=int(self.sentence_count.value() or "3"),
+            min_chars=self.settings.ai_min_chars,
+            max_chars=self.settings.ai_max_chars,
+            student_focus=student_focus,
             previous_outputs=previous,
             custom_prompt=self.custom_prompt.toPlainText(),
         )
         self._requested_student_count = request.student_count
         self._regenerate_lines = list(regenerate_lines)
-        self.generate_button.setEnabled(False)
+        self._fitting = False
         self.loading_title.setText(
             f"선택한 {student_count}줄을 다시 생성하고 있습니다"
             if regenerate_lines
             else "교과 평어를 생성하고 있습니다"
         )
+        self._run_worker(request, api_key)
+
+    def _start_fit(self, lines: list[int], texts: list[str]) -> None:
+        provider = self.provider.value()
+        api_key = self.secrets.get_api_key(provider)
+        if not provider or not api_key:
+            QMessageBox.information(self, "API 키 필요", "선택한 AI 서비스의 API 키를 등록하세요.")
+            self.refresh_api_keys()
+            return
+        request = GenerationRequest(
+            provider=provider,
+            model=self.model.model_id(),
+            standards=[],
+            student_count=len(texts),
+            sentence_count=self.settings.ai_sentence_count,
+            min_chars=self.settings.ai_min_chars,
+            max_chars=self.settings.ai_max_chars,
+            custom_prompt=self.custom_prompt.toPlainText(),
+            length_fix_lines=texts,
+        )
+        self._requested_student_count = len(texts)
+        self._regenerate_lines = list(lines)
+        self._fitting = True
+        self.loading_title.setText(f"선택한 {len(texts)}줄의 글자 수를 맞추고 있습니다")
+        self._run_worker(request, api_key)
+
+    def _run_worker(self, request: GenerationRequest, api_key: str) -> None:
+        provider, model, student_count = request.provider, request.model, request.student_count
+        self.generate_button.setEnabled(False)
         self.result_stack.setCurrentWidget(self.loading_state)
         set_faded_text(self.status, "생성 중...")
         self.worker = GenerationWorker(request, api_key, self)
@@ -967,6 +1343,10 @@ class AiTab(QWidget):
         self._update_selection_status()
 
     def _on_generated(self, result: GenerationResult) -> None:
+        if self._fitting:
+            self._fitting = False
+            self._on_fitted(result)
+            return
         # 예상보다 얼마나 빨랐는지(느렸는지)를 지난번 값과 평균 내어 다음 어림에 씁니다.
         ratio = (time.monotonic() - self._started_at) / max(self._base_expected, 1)
         previous = self._speed_ratio.get(self._timing_key)
@@ -974,6 +1354,8 @@ class AiTab(QWidget):
         lines = self._regenerate_lines
         self._regenerate_lines = []
         suffix = " · 자동 보정 1회 수행" if result.repaired else ""
+        if result.length_fixed:
+            suffix += f" · 글자 수 보정 {result.length_fixed}개"
         if lines:
             self.result_stack.setCurrentWidget(self.result)
             if len(result.comments) != len(lines):
@@ -1006,7 +1388,20 @@ class AiTab(QWidget):
                 "결과를 확인한 뒤 NEIS 입력 표에 넣거나 다시 생성하세요.",
             )
 
+    def _on_fitted(self, result: GenerationResult) -> None:
+        lines = self._regenerate_lines
+        self._regenerate_lines = []
+        self.result_stack.setCurrentWidget(self.result)
+        if len(result.comments) != len(lines):
+            set_faded_text(self.status, "글자 수 맞추기 실패 · 기존 결과 유지")
+            return
+        self.result.setPlainText(replace_lines(self.result.toPlainText(), lines, result.comments))
+        self.last_comments = parse_comments(self.result.toPlainText())
+        self._result_unsent = True
+        set_faded_text(self.status, fit_message(result, self.settings.ai_min_chars, self.settings.ai_max_chars, self.settings.ai_sentence_count))
+
     def _on_failed(self, message: str) -> None:
+        self._fitting = False
         self._regenerate_lines = []
         QMessageBox.critical(self, "생성 실패", message)
         self._show_previous_result()
