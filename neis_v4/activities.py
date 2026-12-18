@@ -174,6 +174,8 @@ def new_area_state(area: str = "") -> dict:
         "min_chars": DEFAULT_MIN_CHARS,
         "max_chars": DEFAULT_MAX_CHARS,
         "per_student": DEFAULT_PER_STUDENT,
+        # 영역마다 따로 적는 사용자 추가 지시(예: 진로는 꿈과 연결해 쓰기)
+        "custom_prompt": "",
     }
 
 
@@ -192,6 +194,7 @@ def normalize_work(raw: dict) -> dict[str, dict]:
             ] if isinstance(value["activities"], list) else []
         if isinstance(value, dict):
             state["examples"] = str(value.get("examples", ""))
+            state["custom_prompt"] = str(value.get("custom_prompt", ""))
             state["notes"] = [str(note) for note in value.get("notes", [])] if isinstance(value.get("notes"), list) else []
             for key in ("min_chars", "max_chars", "per_student"):
                 try:

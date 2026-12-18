@@ -275,6 +275,18 @@ class ActivityTab(QWidget):
         self.defaults_button = QPushButton("기본 주제 넣기")
         self.defaults_button.setProperty("variant", "ghost")
         self.defaults_button.setToolTip("흔히 하는 창체 주제를 체크하지 않은 채로 목록 아래에 다시 넣습니다.")
+        self.custom_prompt_toggle = QPushButton("▸ 사용자 프롬프트")
+        self.custom_prompt_toggle.setCheckable(True)
+        self.custom_prompt_toggle.setProperty("variant", "ghost")
+        self.custom_prompt_toggle.setToolTip("이 영역의 평어에 덧붙일 지시를 적습니다. 영역마다 따로 기억합니다.")
+        self.custom_prompt_note = QLabel("기존 작성 규칙과 충돌하지 않는 범위에서만 반영됩니다. 영역마다 따로 기억합니다.")
+        self.custom_prompt_note.setObjectName("MutedLabel")
+        self.custom_prompt_note.setWordWrap(True)
+        self.custom_prompt_note.setVisible(False)
+        self.custom_prompt = QPlainTextEdit()
+        self.custom_prompt.setPlaceholderText("예: 공동체 의식을 강조, '~다짐함'은 자주 쓰지 않기, 꿈과 연결해 쓰기")
+        self.custom_prompt.setFixedHeight(80)
+        self.custom_prompt.setVisible(False)
         self.list_status = QLabel()
         self.list_status.setObjectName("MutedLabel")
         self.list_status.setWordWrap(True)
@@ -410,6 +422,9 @@ class ActivityTab(QWidget):
         per_row.addWidget(QLabel("자"))
         per_row.addStretch(1)
         box.addLayout(per_row)
+        box.addWidget(self.custom_prompt_toggle, 0, Qt.AlignLeft)
+        box.addWidget(self.custom_prompt_note)
+        box.addWidget(self.custom_prompt)
         list_tools = QHBoxLayout()
         list_tools.addWidget(QLabel("평어에 쓸 활동을 체크하세요"))
         list_tools.addStretch(1)
@@ -541,6 +556,8 @@ class ActivityTab(QWidget):
         self.generate_button.clicked.connect(self._generate)
         self.regenerate_button.clicked.connect(self._regenerate_selected)
         self.fit_button.clicked.connect(self._fit_selected)
+        self.custom_prompt_toggle.toggled.connect(self._toggle_custom_prompt)
+        self.custom_prompt.textChanged.connect(self._on_custom_prompt_changed)
         self.copy_button.clicked.connect(self._copy_result)
         self.apply_button.clicked.connect(self._apply_result)
         self.cancel_button.clicked.connect(self._cancel_generation)
@@ -582,6 +599,10 @@ class ActivityTab(QWidget):
             widget.setValue(state[key])
             widget.blockSignals(False)
         self.result.set_length_range(state["min_chars"], state["max_chars"])
+        self.custom_prompt.blockSignals(True)
+        self.custom_prompt.setPlainText(state["custom_prompt"])
+        self.custom_prompt.blockSignals(False)
+        self._update_custom_prompt_toggle()
         self.result_heading.setText(f"3. 생성 결과 · {self.area}활동")
         self.result.setPlainText(self.results[self.area])
         if self.worker and self._worker_area == self.area:
@@ -651,6 +672,23 @@ class ActivityTab(QWidget):
         self._save_work()
         self._load_area()
         set_faded_text(self.status, f"기본 주제 {added}개를 넣었습니다. 우리 반이 실제로 한 활동만 체크하세요.")
+
+    def _toggle_custom_prompt(self, _checked: bool) -> None:
+        self._update_custom_prompt_toggle()
+
+    def _update_custom_prompt_toggle(self) -> None:
+        opened = self.custom_prompt_toggle.isChecked()
+        written = " (작성됨)" if self.state["custom_prompt"].strip() else ""
+        self.custom_prompt_toggle.setText(f"{'▾' if opened else '▸'} 사용자 프롬프트{written}")
+        self.custom_prompt_note.setVisible(opened)
+        self.custom_prompt.setVisible(opened)
+
+    def _on_custom_prompt_changed(self) -> None:
+        text = self.custom_prompt.toPlainText().strip()
+        if text != self.state["custom_prompt"]:
+            self.state["custom_prompt"] = text
+            self._save_work()
+        self._update_custom_prompt_toggle()
 
     def checked_activities(self) -> list[str]:
         return [item["text"] for item in self.state["activities"] if item["checked"]]
@@ -833,6 +871,7 @@ class ActivityTab(QWidget):
             activities_per_student=self.state["per_student"],
             student_notes=student_notes if any(note.strip() for note in student_notes) else [],
             examples=pick_examples(self.state["examples"], activities),
+            custom_prompt=self.state["custom_prompt"],
         )
 
     def _start_generation(self, regenerate_lines: list[int], fit_texts: list[str] | None = None) -> None:

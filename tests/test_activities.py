@@ -284,6 +284,22 @@ class ActivityTabTest(unittest.TestCase):
         self.assertEqual(self.tab.result.toPlainText(), f"{good}\n{fixed}")
         self.assertIn("글자 수를 다듬었습니다", self.tab.status.text())
 
+    def test_custom_prompt_is_per_area_saved_and_sent(self) -> None:
+        self.paste_plan(PDF_TEXT)
+        self.tab.custom_prompt_toggle.click()
+        self.assertTrue(self.tab.custom_prompt.isVisibleTo(self.tab))
+        self.tab.custom_prompt.setPlainText("공동체 의식을 강조")
+        self.assertIn("작성됨", self.tab.custom_prompt_toggle.text())
+        request = self.tab.build_request([])
+        self.assertEqual(request.custom_prompt, "공동체 의식을 강조")
+        self.assertIn("공동체 의식을 강조", build_prompt(request))
+        self.tab.area_control.button(CAREER).click()
+        self.assertEqual(self.tab.custom_prompt.toPlainText(), "")
+        self.assertNotIn("작성됨", self.tab.custom_prompt_toggle.text())
+        saved = normalize_work(Storage(Path(self.folder.name)).load_activity_work())
+        self.assertEqual(saved[AUTONOMY]["custom_prompt"], "공동체 의식을 강조")
+        self.assertEqual(saved[CAREER]["custom_prompt"], "")
+
     def test_notes_dialog_paste(self) -> None:
         dialog = NotesDialog(CLUB, ["학생 1", "학생 2", "학생 3"], ["메모"])
         dialog.table.setCurrentCell(1, 0)
